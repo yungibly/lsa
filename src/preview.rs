@@ -3,9 +3,7 @@ use crate::{
     cache::{Cache, Key},
     kitty::Payload,
 };
-use image::{
-    DynamicImage, ImageDecoder, ImageReader, Limits, Rgba, RgbaImage, metadata::Orientation,
-};
+use image::{DynamicImage, ImageDecoder, ImageReader, Limits, RgbaImage, metadata::Orientation};
 use std::{
     fs::{self, OpenOptions},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
@@ -105,11 +103,10 @@ pub fn decoding<R>(jobs: &[Job], work: impl FnOnce() -> R) -> R {
     work()
 }
 
-/// Decode and compress a job's thumbnail. Failures become error artwork.
+/// Decode and compress a job's thumbnail. Cache hits return the compressed
+/// Kitty payload directly with no re-compression. Failures become error artwork.
 pub fn decode(job: &Job, cache: &Mutex<&mut Cache<'_>>) -> Result<Payload, ()> {
-    load_shared(&job.path, job.width, job.height, cache)
-        .map(Payload::new)
-        .map_err(|_| ())
+    load_payload_shared(&job.path, job.width, job.height, cache).map_err(|_| ())
 }
 
 #[cfg(test)]
@@ -119,17 +116,18 @@ pub fn load(
     height: u32,
     cache: &mut Cache<'_>,
 ) -> Result<RgbaImage, Box<dyn std::error::Error>> {
-    load_shared(path, width, height, &Mutex::new(cache))
+    let payload = load_payload_shared(path, width, height, &Mutex::new(cache))?;
+    Ok(payload.to_rgba()?)
 }
 
 /// As [`load`], for workers sharing one invocation cache. The lock covers only
-/// cache lookups and insertions, never source reads or decoding.
-pub fn load_shared(
+/// cache lookups and insertions, never source reads, decoding, or compression.
+pub fn load_payload_shared(
     path: &Path,
     width: u32,
     height: u32,
     cache: &Mutex<&mut Cache<'_>>,
-) -> Result<RgbaImage, Box<dyn std::error::Error>> {
+) -> Result<Payload, Box<dyn std::error::Error>> {
     let cache = || cache.lock().unwrap_or_else(PoisonError::into_inner);
     if width == 0 || height == 0 || width > 320 || height > 240 {
         return Err(invalid("invalid thumbnail size").into());
@@ -157,19 +155,20 @@ pub fn load_shared(
     // special files must not acquire a preview merely because storage is warm.
     let key = cache().enabled().then(|| Key::new(&meta, width, height));
     let hit = key.as_ref().and_then(|key| cache().get(key));
-    if let (Some(key), Some(image)) = (&key, hit) {
+    if let (Some(key), Some(payload)) = (&key, hit) {
         if *key != Key::new(&file.metadata()?, width, height) {
             return Err(invalid("source changed during cache lookup").into());
         }
-        return Ok(image);
+        return Ok(payload);
     }
     let image = decode_file(&mut file, meta.len(), width, height, system)?;
+    let payload = Payload::new(image);
     if let Some(key) = key
         && key == Key::new(&file.metadata()?, width, height)
     {
-        cache().put(&key, &image);
+        cache().put(&key, &payload);
     }
-    Ok(image)
+    Ok(payload)
 }
 
 fn decode_file(
@@ -182,14 +181,24 @@ fn decode_file(
     #[cfg(target_os = "macos")]
     if system {
         match crate::imageio::thumbnail(file, len, width, height, PIXEL_LIMIT) {
-            Ok(thumb) => return Ok(canvas(&thumb, width, height)),
+            Ok(thumb) => {
+                let (tw, th) = thumb.dimensions();
+                return Ok(canvas_premultiplied(tw, th, thumb.as_raw(), width, height));
+            }
             // A JPEG ImageIO rejects, or a misnamed file, may still suit the
             // Rust decoders; ImageIO-only sizes cannot.
             Err(error) if len > INPUT_LIMIT => return Err(invalid(error).into()),
             Err(_) => {}
         }
     }
-    let _ = system;
+    // On platforms without ImageIO, try an embedded JPEG EXIF thumbnail before
+    // decoding a full multi-megapixel source. Always rewind before fallback.
+    if !system {
+        if let Some(image) = try_exif_thumbnail(file, len, width, height) {
+            return Ok(image);
+        }
+        file.seek(SeekFrom::Start(0))?;
+    }
     // ImageIO reads with pread, leaving this descriptor's offset at the start.
     let source = Bounded {
         reader: file,
@@ -197,6 +206,53 @@ fn decode_file(
         position: 0,
     };
     decode_reader(BufReader::new(source), width, height)
+}
+
+fn try_exif_thumbnail(file: &mut fs::File, len: u64, width: u32, height: u32) -> Option<RgbaImage> {
+    let thumb = crate::exif::extract(file, len)?;
+    let (tw, th) = thumb.thumb_dims;
+    let swap = matches!(
+        thumb.orientation,
+        Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH
+    );
+    let (req_w, req_h) = if swap {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    let (fit_w, fit_h) = fit_dimensions(tw, th, req_w, req_h);
+    let oversized_main = thumb
+        .main_dims
+        .is_some_and(|(mw, mh)| u64::from(mw) * u64::from(mh) > PIXEL_LIMIT);
+    // Reject letterboxed or differently oriented thumbnails whose aspect ratio
+    // diverges from the main JPEG SOF dimensions.
+    if let Some((mw, mh)) = thumb.main_dims {
+        let a = u64::from(tw) * u64::from(mh);
+        let b = u64::from(th) * u64::from(mw);
+        if a.abs_diff(b) * 20 > a.max(b) {
+            return None;
+        }
+    }
+    // Avoid blurry upscaling when full decode stays within PIXEL_LIMIT. Above
+    // PIXEL_LIMIT (e.g. 24-48 MP photos on Linux), any usable preview wins.
+    if !oversized_main && (tw * 4 < fit_w * 3 || th * 4 < fit_h * 3) {
+        return None;
+    }
+    if oversized_main && (tw < 32 || th < 32) {
+        return None;
+    }
+    let mut reader =
+        ImageReader::with_format(io::Cursor::new(thumb.bytes), image::ImageFormat::Jpeg);
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(2048);
+    limits.max_image_height = Some(2048);
+    limits.max_alloc = Some(ALLOC_LIMIT);
+    reader.limits(limits);
+    let image = reader.decode().ok()?;
+    Some(finish_image(image, thumb.orientation, width, height))
 }
 
 /// Snapshot-length reader: a growing source cannot make a decoder read or
@@ -271,6 +327,151 @@ fn decode_reader(
     }
     let orientation = decoder.orientation()?;
     let image = DynamicImage::from_decoder(decoder)?;
+    Ok(finish_image(image, orientation, width, height))
+}
+
+fn fit_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    let ratio = (f64::from(max_w) / f64::from(src_w)).min(f64::from(max_h) / f64::from(src_h));
+    let nw = (f64::from(src_w) * ratio).round().max(1.0) as u32;
+    let nh = (f64::from(src_h) * ratio).round().max(1.0) as u32;
+    if nw > max_w {
+        let ratio = f64::from(max_w) / f64::from(src_w);
+        (max_w, (f64::from(src_h) * ratio).round().max(1.0) as u32)
+    } else if nh > max_h {
+        let ratio = f64::from(max_h) / f64::from(src_h);
+        ((f64::from(src_w) * ratio).round().max(1.0) as u32, max_h)
+    } else {
+        (nw, nh)
+    }
+}
+
+/// Cache-friendly sequential-scanline box downscale for RGB8 images.
+/// Reads every source row once left-to-right instead of jumping across rows.
+fn downscale_rgb(src: &image::RgbImage, dst_w: u32, dst_h: u32) -> image::RgbImage {
+    let (src_w, src_h) = src.dimensions();
+    let raw = src.as_raw();
+    let stride = src_w as usize * 3;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let mut x_bounds = [(0usize, 0usize); 320];
+    for (ox, slot) in x_bounds[..dw].iter_mut().enumerate() {
+        let x0 = (ox as u64 * u64::from(src_w) / u64::from(dst_w)) as usize;
+        let x1 = (((ox as u64 + 1) * u64::from(src_w)) / u64::from(dst_w))
+            .max(x0 as u64 + 1)
+            .min(u64::from(src_w)) as usize;
+        *slot = (x0, x1);
+    }
+    let mut out = vec![0u8; dw * dh * 3];
+    let mut sums = [[0u64; 3]; 320];
+    for oy in 0..dh {
+        let y0 = (oy as u64 * u64::from(src_h) / u64::from(dst_h)) as usize;
+        let y1 = (((oy as u64 + 1) * u64::from(src_h)) / u64::from(dst_h))
+            .max(y0 as u64 + 1)
+            .min(u64::from(src_h)) as usize;
+        let rows = (y1 - y0) as u64;
+        sums[..dw].fill([0; 3]);
+        for y in y0..y1 {
+            let row = &raw[y * stride..(y + 1) * stride];
+            for (sum, &(x0, x1)) in sums[..dw].iter_mut().zip(&x_bounds[..dw]) {
+                let mut r = 0u64;
+                let mut g = 0u64;
+                let mut b = 0u64;
+                for px in row[x0 * 3..x1 * 3].as_chunks::<3>().0 {
+                    r += u64::from(px[0]);
+                    g += u64::from(px[1]);
+                    b += u64::from(px[2]);
+                }
+                sum[0] += r;
+                sum[1] += g;
+                sum[2] += b;
+            }
+        }
+        let dst_row = &mut out[oy * dw * 3..(oy + 1) * dw * 3];
+        for ((dst, sum), &(x0, x1)) in dst_row
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .zip(&sums[..dw])
+            .zip(&x_bounds[..dw])
+        {
+            let count = rows * (x1 - x0) as u64;
+            let half = count / 2;
+            dst[0] = ((sum[0] + half) / count) as u8;
+            dst[1] = ((sum[1] + half) / count) as u8;
+            dst[2] = ((sum[2] + half) / count) as u8;
+        }
+    }
+    image::RgbImage::from_raw(dst_w, dst_h, out).expect("box downscale rgb buffer matches size")
+}
+
+/// Cache-friendly sequential-scanline box downscale for RGBA8 images.
+fn downscale_rgba(src: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImage {
+    let (src_w, src_h) = src.dimensions();
+    let raw = src.as_raw();
+    let stride = src_w as usize * 4;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let mut x_bounds = [(0usize, 0usize); 320];
+    for (ox, slot) in x_bounds[..dw].iter_mut().enumerate() {
+        let x0 = (ox as u64 * u64::from(src_w) / u64::from(dst_w)) as usize;
+        let x1 = (((ox as u64 + 1) * u64::from(src_w)) / u64::from(dst_w))
+            .max(x0 as u64 + 1)
+            .min(u64::from(src_w)) as usize;
+        *slot = (x0, x1);
+    }
+    let mut out = vec![0u8; dw * dh * 4];
+    let mut sums = [[0u64; 4]; 320];
+    for oy in 0..dh {
+        let y0 = (oy as u64 * u64::from(src_h) / u64::from(dst_h)) as usize;
+        let y1 = (((oy as u64 + 1) * u64::from(src_h)) / u64::from(dst_h))
+            .max(y0 as u64 + 1)
+            .min(u64::from(src_h)) as usize;
+        let rows = (y1 - y0) as u64;
+        sums[..dw].fill([0; 4]);
+        for y in y0..y1 {
+            let row = &raw[y * stride..(y + 1) * stride];
+            for (sum, &(x0, x1)) in sums[..dw].iter_mut().zip(&x_bounds[..dw]) {
+                let mut r = 0u64;
+                let mut g = 0u64;
+                let mut b = 0u64;
+                let mut a = 0u64;
+                for px in row[x0 * 4..x1 * 4].as_chunks::<4>().0 {
+                    r += u64::from(px[0]);
+                    g += u64::from(px[1]);
+                    b += u64::from(px[2]);
+                    a += u64::from(px[3]);
+                }
+                sum[0] += r;
+                sum[1] += g;
+                sum[2] += b;
+                sum[3] += a;
+            }
+        }
+        let dst_row = &mut out[oy * dw * 4..(oy + 1) * dw * 4];
+        for ((dst, sum), &(x0, x1)) in dst_row
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(&sums[..dw])
+            .zip(&x_bounds[..dw])
+        {
+            let count = rows * (x1 - x0) as u64;
+            let half = count / 2;
+            dst[0] = ((sum[0] + half) / count) as u8;
+            dst[1] = ((sum[1] + half) / count) as u8;
+            dst[2] = ((sum[2] + half) / count) as u8;
+            dst[3] = ((sum[3] + half) / count) as u8;
+        }
+    }
+    RgbaImage::from_raw(dst_w, dst_h, out).expect("box downscale rgba buffer matches size")
+}
+
+fn finish_image(
+    image: DynamicImage,
+    orientation: Orientation,
+    width: u32,
+    height: u32,
+) -> RgbaImage {
     // Rotate only the thumbnail, avoiding a second full-resolution allocation
     // and a full-image rotation pass for portrait JPEGs.
     let swap = matches!(
@@ -280,13 +481,27 @@ fn decode_reader(
             | Orientation::Rotate90FlipH
             | Orientation::Rotate270FlipH
     );
-    let mut thumb = if swap {
-        image.thumbnail(height, width)
+    let (target_w, target_h) = if swap {
+        (height, width)
     } else {
-        image.thumbnail(width, height)
+        (width, height)
+    };
+    let (src_w, src_h) = (image.width(), image.height());
+    let (dst_w, dst_h) = fit_dimensions(src_w, src_h, target_w, target_h);
+    let mut thumb = match &image {
+        DynamicImage::ImageRgb8(rgb) if src_w >= dst_w && src_h >= dst_h => {
+            DynamicImage::ImageRgb8(downscale_rgb(rgb, dst_w, dst_h))
+        }
+        DynamicImage::ImageRgba8(rgba) if src_w >= dst_w && src_h >= dst_h => {
+            DynamicImage::ImageRgba8(downscale_rgba(rgba, dst_w, dst_h))
+        }
+        _ => image.thumbnail(target_w, target_h),
     };
     thumb.apply_orientation(orientation);
-    Ok(canvas(&thumb.into_rgba8(), width, height))
+    match thumb {
+        DynamicImage::ImageRgb8(rgb) => canvas_rgb(&rgb, width, height),
+        other => canvas(&other.into_rgba8(), width, height),
+    }
 }
 
 #[cfg(test)]
@@ -295,26 +510,139 @@ fn fit(image: &DynamicImage, width: u32, height: u32) -> RgbaImage {
     canvas(&thumb, width, height)
 }
 
-pub(crate) fn canvas(thumb: &RgbaImage, width: u32, height: u32) -> RgbaImage {
-    let x = (width - thumb.width()) / 2;
-    let y = (height - thumb.height()) / 2;
-    let mut canvas = RgbaImage::new(width, height);
-    // Neutral checker only beneath the image; letterboxing stays transparent.
-    for (tx, ty, pixel) in thumb.enumerate_pixels() {
-        let alpha = u32::from(pixel[3]);
-        let bg = if (tx / 8 + ty / 8) % 2 == 0 { 176 } else { 216 };
-        let mut color = [0, 0, 0, 255];
-        for i in 0..3 {
-            color[i] = ((u32::from(pixel[i]) * alpha + bg * (255 - alpha) + 127) / 255) as u8;
+fn canvas_rgb(thumb: &image::RgbImage, width: u32, height: u32) -> RgbaImage {
+    let (tw, th) = thumb.dimensions();
+    let x = ((width - tw) / 2) as usize;
+    let y = ((height - th) / 2) as usize;
+    let mut out = vec![0u8; width as usize * height as usize * 4];
+    let src = thumb.as_raw();
+    let dst_stride = width as usize * 4;
+    let src_stride = tw as usize * 3;
+    for ty in 0..th as usize {
+        let src_row = &src[ty * src_stride..(ty + 1) * src_stride];
+        let dst_row =
+            &mut out[(y + ty) * dst_stride + x * 4..(y + ty) * dst_stride + (x + tw as usize) * 4];
+        for (dst, px) in dst_row
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src_row.as_chunks::<3>().0)
+        {
+            dst[0] = px[0];
+            dst[1] = px[1];
+            dst[2] = px[2];
+            dst[3] = 255;
         }
-        canvas.put_pixel(x + tx, y + ty, Rgba(color));
     }
-    canvas
+    RgbaImage::from_raw(width, height, out).expect("canvas_rgb buffer matches dimensions")
+}
+
+/// Composite straight-alpha RGBA onto the centered checker canvas, with a fast
+/// path for opaque and fully transparent pixels.
+pub(crate) fn canvas(thumb: &RgbaImage, width: u32, height: u32) -> RgbaImage {
+    let (tw, th) = thumb.dimensions();
+    let x = ((width - tw) / 2) as usize;
+    let y = ((height - th) / 2) as usize;
+    let mut out = vec![0u8; width as usize * height as usize * 4];
+    let src = thumb.as_raw();
+    let dst_stride = width as usize * 4;
+    let src_stride = tw as usize * 4;
+    for ty in 0..th as usize {
+        let src_row = &src[ty * src_stride..(ty + 1) * src_stride];
+        let dst_row =
+            &mut out[(y + ty) * dst_stride + x * 4..(y + ty) * dst_stride + (x + tw as usize) * 4];
+        let cy = ty / 8;
+        for (tx, (dst, px)) in dst_row
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src_row.as_chunks::<4>().0)
+            .enumerate()
+        {
+            let alpha = u32::from(px[3]);
+            if alpha == 255 {
+                *dst = *px;
+            } else {
+                let bg = if (tx / 8 + cy) % 2 == 0 {
+                    176u32
+                } else {
+                    216u32
+                };
+                if alpha == 0 {
+                    dst[0] = bg as u8;
+                    dst[1] = bg as u8;
+                    dst[2] = bg as u8;
+                    dst[3] = 255;
+                } else {
+                    let inv = 255 - alpha;
+                    dst[0] = ((u32::from(px[0]) * alpha + bg * inv + 127) / 255) as u8;
+                    dst[1] = ((u32::from(px[1]) * alpha + bg * inv + 127) / 255) as u8;
+                    dst[2] = ((u32::from(px[2]) * alpha + bg * inv + 127) / 255) as u8;
+                    dst[3] = 255;
+                }
+            }
+        }
+    }
+    RgbaImage::from_raw(width, height, out).expect("canvas buffer matches dimensions")
+}
+
+/// Composite premultiplied-alpha RGBA8888 directly onto the checker canvas
+/// (for tiny-skia SVGs and macOS CGBitmapContext), avoiding demultiply/remultiply.
+pub(crate) fn canvas_premultiplied(
+    tw: u32,
+    th: u32,
+    premul: &[u8],
+    width: u32,
+    height: u32,
+) -> RgbaImage {
+    let x = ((width - tw) / 2) as usize;
+    let y = ((height - th) / 2) as usize;
+    let mut out = vec![0u8; width as usize * height as usize * 4];
+    let dst_stride = width as usize * 4;
+    let src_stride = tw as usize * 4;
+    for ty in 0..th as usize {
+        let src_row = &premul[ty * src_stride..(ty + 1) * src_stride];
+        let dst_row =
+            &mut out[(y + ty) * dst_stride + x * 4..(y + ty) * dst_stride + (x + tw as usize) * 4];
+        let cy = ty / 8;
+        for (tx, (dst, px)) in dst_row
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src_row.as_chunks::<4>().0)
+            .enumerate()
+        {
+            let alpha = u32::from(px[3]);
+            if alpha == 255 {
+                *dst = *px;
+            } else {
+                let bg = if (tx / 8 + cy) % 2 == 0 {
+                    176u32
+                } else {
+                    216u32
+                };
+                if alpha == 0 {
+                    dst[0] = bg as u8;
+                    dst[1] = bg as u8;
+                    dst[2] = bg as u8;
+                    dst[3] = 255;
+                } else {
+                    let bg_part = ((bg * (255 - alpha) + 127) / 255) as u8;
+                    dst[0] = px[0].saturating_add(bg_part);
+                    dst[1] = px[1].saturating_add(bg_part);
+                    dst[2] = px[2].saturating_add(bg_part);
+                    dst[3] = 255;
+                }
+            }
+        }
+    }
+    RgbaImage::from_raw(width, height, out).expect("canvas_premultiplied buffer matches dimensions")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::Rgba;
     use std::io::Cursor;
     fn decode(
         bytes: &[u8],
@@ -558,6 +886,75 @@ mod tests {
                 error < 5 * actual.as_raw().len() as u32,
                 "orientation {value}: {error}"
             );
+        }
+    }
+
+    #[test]
+    fn exif_thumbnail_handles_oversized_jpegs_and_rejects_mismatched_aspect() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/preview-tests");
+        std::fs::create_dir_all(&dir).unwrap();
+        let thumb_img = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            160,
+            120,
+            image::Rgb([20, 210, 40]),
+        ));
+        let mut thumb_jpeg = Cursor::new(Vec::new());
+        thumb_img
+            .write_to(&mut thumb_jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        // 6000x4500 = 27 MP (> PIXEL_LIMIT), matching 4:3 aspect with 160x120 thumb.
+        let oversized = crate::exif::tests::build_jpeg_with_exif_thumb(
+            6000,
+            4500,
+            thumb_jpeg.get_ref(),
+            6,
+            false,
+        );
+        let path = dir.join(format!("{}-oversized-exif.jpg", std::process::id()));
+        std::fs::write(&path, &oversized).unwrap();
+        let mut file = fs::File::open(&path).unwrap();
+        let result = try_exif_thumbnail(&mut file, oversized.len() as u64, 48, 48);
+        std::fs::remove_file(&path).unwrap();
+        let image = result.expect("oversized JPEG with valid EXIF thumb previews");
+        assert_eq!(image.dimensions(), (48, 48));
+        // Rotated 90 deg -> portrait 36x48 inside 48x48 -> transparent left margin, green center.
+        assert_eq!(image.get_pixel(0, 24)[3], 0);
+        assert!(image.get_pixel(24, 24)[1] > 180);
+
+        // 16:9 main SOF with 4:3 thumbnail must be rejected as mismatched/letterboxed.
+        let mismatched = crate::exif::tests::build_jpeg_with_exif_thumb(
+            3840,
+            2160,
+            thumb_jpeg.get_ref(),
+            1,
+            false,
+        );
+        let path = dir.join(format!("{}-mismatch-exif.jpg", std::process::id()));
+        std::fs::write(&path, &mismatched).unwrap();
+        let mut file = fs::File::open(&path).unwrap();
+        let result = try_exif_thumbnail(&mut file, mismatched.len() as u64, 48, 48);
+        std::fs::remove_file(&path).unwrap();
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn premultiplied_canvas_matches_straight_canvas() {
+        let straight = RgbaImage::from_fn(24, 16, |x, y| {
+            let a = ((x * 11 + y * 13) % 256) as u8;
+            Rgba([(x * 9) as u8, (y * 15) as u8, 120, a])
+        });
+        let mut premul = Vec::with_capacity(24 * 16 * 4);
+        for p in straight.pixels() {
+            let a = u32::from(p[3]);
+            premul.push(((u32::from(p[0]) * a + 127) / 255) as u8);
+            premul.push(((u32::from(p[1]) * a + 127) / 255) as u8);
+            premul.push(((u32::from(p[2]) * a + 127) / 255) as u8);
+            premul.push(p[3]);
+        }
+        let a = canvas(&straight, 32, 24);
+        let b = canvas_premultiplied(24, 16, &premul, 32, 24);
+        for (pa, pb) in a.as_raw().iter().zip(b.as_raw()) {
+            assert!(pa.abs_diff(*pb) <= 1, "{pa} vs {pb}");
         }
     }
 }

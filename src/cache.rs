@@ -1,12 +1,12 @@
 //! Opt-in, bounded thumbnail experiment. No directory scans, access-time
 //! writes, terminal IDs, or work until a budgeted preview actually needs it.
-use image::RgbaImage;
+use crate::kitty::Payload;
 use std::{
     collections::hash_map::RandomState,
     ffi::CString,
     fs::{self, File, Metadata, OpenOptions},
     hash::BuildHasher,
-    io::{self, Read, Write},
+    io::{self, BufWriter, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
@@ -17,18 +17,21 @@ use std::{
 // Bump BOTH for changes to the record, source limits, decoder, orientation,
 // resize filter, transparency checker, or other pixel transforms. Pixels
 // depend on the platform decoder (ImageIO on macOS), so the magic does too.
-pub const NAMESPACE: &str = "lsa-thumbnails-v3";
+pub const NAMESPACE: &str = "lsa-thumbnails-v4";
 const MAGIC: &[u8; 8] = if cfg!(target_os = "macos") {
-    b"LSATHM3M"
+    b"LSATHM4M"
 } else {
-    b"LSATHM03"
+    b"LSATHM04"
 };
-pub const SLOTS: usize = 64;
+pub const SLOTS: usize = 256;
 const WAYS: usize = 8;
 const KEY_LEN: usize = 80;
-const HEADER_LEN: usize = KEY_LEN + 4;
+// Header: 80-byte key + 1-byte encoding flags (0=raw RGBA, 1=zlib o=z) + 4-byte CRC32.
+const HEADER_LEN: usize = KEY_LEN + 1 + 4;
 pub const STORAGE_LIMIT: usize = (SLOTS + 1) * (HEADER_LEN + 320 * 240 * 4);
 const STAGING: &str = "staging.tmp";
+const FLAG_RAW: u8 = 0;
+const FLAG_ZLIB: u8 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Key([u8; KEY_LEN]);
@@ -96,7 +99,7 @@ impl<'a> Cache<'a> {
         self.path.is_some()
     }
 
-    pub fn get(&mut self, key: &Key) -> Option<RgbaImage> {
+    pub fn get(&mut self, key: &Key) -> Option<Payload> {
         let path = self.path?;
         let store = self.store.get_or_insert_with(|| Store::open(path, true));
         let result = match store {
@@ -104,9 +107,9 @@ impl<'a> Cache<'a> {
             Err(_) => Err(invalid("cache unavailable")),
         };
         match result {
-            Ok(Some(image)) => {
+            Ok(Some(payload)) => {
                 self.stats.hits += 1;
-                Some(image)
+                Some(payload)
             }
             other => {
                 self.stats.misses += 1;
@@ -116,9 +119,9 @@ impl<'a> Cache<'a> {
         }
     }
 
-    pub fn put(&mut self, key: &Key, image: &RgbaImage) {
+    pub fn put(&mut self, key: &Key, payload: &Payload) {
         if let Some(Ok(store)) = &self.store {
-            match store.put(key, image) {
+            match store.put(key, payload) {
                 Ok(()) => self.stats.writes += 1,
                 Err(_) => self.stats.errors += 1,
             }
@@ -197,7 +200,7 @@ impl Store {
         })
     }
 
-    fn get(&self, key: &Key) -> io::Result<Option<RgbaImage>> {
+    fn get(&self, key: &Key) -> io::Result<Option<Payload>> {
         let (width, height) = key.dimensions()?;
         let _guard = self.acquire(libc::LOCK_SH)?;
         let mut error = None;
@@ -216,8 +219,8 @@ impl Store {
             if record.header[..KEY_LEN] != key.0 {
                 continue;
             }
-            match Self::pixels(&mut record, key, width, height) {
-                Ok(image) => return Ok(Some(image)),
+            match Self::payload(&mut record, key, width, height) {
+                Ok(payload) => return Ok(Some(payload)),
                 Err(e) => error = Some(e),
             }
         }
@@ -229,7 +232,7 @@ impl Store {
 
     // Read at most a bounded header per candidate, one open fd at a time.
     fn record(&self, slot: usize) -> io::Result<Option<Record>> {
-        let mut file = match open_at(&self.directory, &format!("{slot:02}.rgba"), libc::O_RDONLY) {
+        let mut file = match open_at(&self.directory, &format!("{slot:03}.kty"), libc::O_RDONLY) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             result => result?,
         };
@@ -249,24 +252,41 @@ impl Store {
         }))
     }
 
-    fn pixels(record: &mut Record, key: &Key, width: u32, height: u32) -> io::Result<RgbaImage> {
-        let length = width as usize * height as usize * 4;
-        if record.length != (HEADER_LEN + length) as u64 {
-            return Err(invalid("invalid thumbnail record size"));
-        }
-        let mut pixels = vec![0; length];
-        record.file.read_exact(&mut pixels)?;
-        if checksum(key, &pixels).to_le_bytes() != record.header[KEY_LEN..] {
+    fn payload(record: &mut Record, key: &Key, width: u32, height: u32) -> io::Result<Payload> {
+        let raw_len = width as usize * height as usize * 4;
+        let flags = record.header[KEY_LEN];
+        let body_len = (record.length - HEADER_LEN as u64) as usize;
+        let zlib = match flags {
+            FLAG_RAW if body_len == raw_len => false,
+            FLAG_ZLIB if (1..=raw_len).contains(&body_len) => true,
+            _ => return Err(invalid("invalid thumbnail record encoding or size")),
+        };
+        let mut data = vec![0; body_len];
+        record.file.read_exact(&mut data)?;
+        if checksum(key, flags, &data).to_le_bytes() != record.header[KEY_LEN + 1..] {
             return Err(invalid("thumbnail checksum mismatch"));
         }
-        RgbaImage::from_raw(width, height, pixels)
-            .ok_or_else(|| invalid("invalid thumbnail pixels"))
+        Ok(Payload::from_cached(width, height, zlib, data))
     }
 
-    fn put(&self, key: &Key, image: &RgbaImage) -> io::Result<()> {
-        if image.dimensions() != key.dimensions()? {
+    fn put(&self, key: &Key, payload: &Payload) -> io::Result<()> {
+        let (width, height) = key.dimensions()?;
+        if payload.dimensions() != (width, height) {
             return Err(invalid("thumbnail dimensions do not match key"));
         }
+        let raw_len = width as usize * height as usize * 4;
+        let data = payload.bytes();
+        let flags = if payload.is_zlib() {
+            if !(1..=raw_len).contains(&data.len()) {
+                return Err(invalid("thumbnail payload exceeds raw bounds"));
+            }
+            FLAG_ZLIB
+        } else {
+            if data.len() != raw_len {
+                return Err(invalid("raw thumbnail length mismatch"));
+            }
+            FLAG_RAW
+        };
         // Never wait for another invocation; hold locks only for bounded cache I/O,
         // not source reads, decoding, or terminal output. Shared readers prevent
         // retaining unlinked records while concurrent writers fill the slots.
@@ -291,17 +311,22 @@ impl Store {
             .unwrap_or_else(|| key.slots().start + self.eviction.hash_one(key.0) as usize % WAYS);
         remove_at(&self.directory, STAGING)?;
         let result = (|| {
-            let mut file = open_at(
+            let file = open_at(
                 &self.directory,
                 STAGING,
                 libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
             )?;
-            file.write_all(&key.0)?;
-            file.write_all(&checksum(key, image.as_raw()).to_le_bytes())?;
-            file.write_all(image.as_raw())?;
+            let mut header = [0u8; HEADER_LEN];
+            header[..KEY_LEN].copy_from_slice(&key.0);
+            header[KEY_LEN] = flags;
+            header[KEY_LEN + 1..].copy_from_slice(&checksum(key, flags, data).to_le_bytes());
+            let mut writer = BufWriter::with_capacity(HEADER_LEN + data.len(), file);
+            writer.write_all(&header)?;
+            writer.write_all(data)?;
+            writer.flush()?;
             // Disposable cache: atomic publication, no fsync durability promise.
             let from = CString::new(STAGING).unwrap();
-            let to = CString::new(format!("{slot:02}.rgba")).unwrap();
+            let to = CString::new(format!("{slot:03}.kty")).unwrap();
             // SAFETY: both names and the directory fd remain valid for the call.
             if unsafe {
                 libc::renameat(
@@ -339,10 +364,11 @@ impl Drop for Guard<'_> {
     }
 }
 
-fn checksum(key: &Key, pixels: &[u8]) -> u32 {
+fn checksum(key: &Key, flags: u8, payload: &[u8]) -> u32 {
     let mut hasher = crc32fast::Hasher::new();
     hasher.update(&key.0);
-    hasher.update(pixels);
+    hasher.update(&[flags]);
+    hasher.update(payload);
     hasher.finalize()
 }
 
@@ -392,7 +418,7 @@ pub fn clear(path: &Path) -> io::Result<()> {
     let store = Store::open(path, false)?;
     let _guard = store.acquire(libc::LOCK_EX)?;
     for slot in 0..SLOTS {
-        remove_at(&store.directory, &format!("{slot:02}.rgba"))?;
+        remove_at(&store.directory, &format!("{slot:03}.kty"))?;
     }
     remove_at(&store.directory, STAGING)
 }
@@ -401,7 +427,7 @@ pub fn clear(path: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::preview;
-    use image::Rgba;
+    use image::{Rgba, RgbaImage};
     use std::{
         os::unix::fs::{PermissionsExt, symlink},
         path::PathBuf,
@@ -438,7 +464,7 @@ mod tests {
 
     fn record_path(root: &Path, key: &Key) -> PathBuf {
         key.slots()
-            .map(|slot| root.join(NAMESPACE).join(format!("{slot:02}.rgba")))
+            .map(|slot| root.join(NAMESPACE).join(format!("{slot:03}.kty")))
             .find(|path| fs::read(path).is_ok_and(|bytes| bytes.starts_with(&key.0)))
             .expect("record was stored")
     }
@@ -508,13 +534,14 @@ mod tests {
         let mut cache = Cache::new(Some(&f.0));
         let expected = preview::load(&source, 32, 24, &mut cache).unwrap();
         let key = Key::new(&fs::metadata(source.clone()).unwrap(), 32, 24);
-        for damage in 0..4 {
+        for damage in 0..5 {
             let record = record_path(&f.0, &key);
             let mut bytes = fs::read(&record).unwrap();
             match damage {
-                0 => bytes[HEADER_LEN + 10] ^= 1,
+                0 => bytes[HEADER_LEN + 2] ^= 1,
                 1 => bytes.truncate(4),
-                2 => bytes[7] = b'0', // Obsolete transform version.
+                2 => bytes[7] = b'0',    // Obsolete transform version.
+                3 => bytes[KEY_LEN] = 9, // Invalid encoding flag.
                 _ => bytes.resize(HEADER_LEN + 320 * 240 * 4 + 1, 0),
             }
             fs::write(&record, bytes).unwrap();
@@ -529,30 +556,35 @@ mod tests {
         }
         assert_eq!(
             (cache.stats.misses, cache.stats.writes, cache.stats.hits),
-            (5, 5, 4)
+            (6, 6, 5)
         );
-        assert_eq!(cache.stats.errors, 3);
+        assert_eq!(cache.stats.errors, 4);
     }
 
     #[test]
     fn collisions_evict_without_false_hits_and_storage_stays_bounded() {
         let f = Fixture::new();
         let source = f.source("source.png", 255);
-        let base = Key::new(&fs::metadata(source).unwrap(), 320, 240);
+        let base = Key::new(&fs::metadata(source).unwrap(), 32, 24);
         let store = Store::open(&f.0, true).unwrap();
         let mut keys = Vec::new();
-        for i in 0..256_u64 {
+        for i in 0..1024_u64 {
             let mut key = base.clone();
             key.0[16..24].copy_from_slice(&i.to_le_bytes());
-            let image = RgbaImage::from_pixel(320, 240, Rgba([i as u8, 0, 0, 255]));
-            store.put(&key, &image).unwrap();
-            assert_eq!(store.get(&key).unwrap().unwrap(), image);
+            let image = RgbaImage::from_pixel(32, 24, Rgba([i as u8, 0, 0, 255]));
+            let payload = Payload::new(image);
+            assert!(payload.is_zlib());
+            store.put(&key, &payload).unwrap();
+            assert_eq!(store.get(&key).unwrap().unwrap(), payload);
             keys.push((key, i as u8));
         }
         let mut retained = 0;
         for (key, color) in keys {
-            if let Some(image) = store.get(&key).unwrap() {
-                assert_eq!(image.get_pixel(0, 0), &Rgba([color, 0, 0, 255]));
+            if let Some(payload) = store.get(&key).unwrap() {
+                assert_eq!(
+                    payload.to_rgba().unwrap().get_pixel(0, 0),
+                    &Rgba([color, 0, 0, 255])
+                );
                 retained += 1;
             }
         }
@@ -565,14 +597,17 @@ mod tests {
             .map(Result::unwrap)
             .collect();
         assert_eq!(records.len(), SLOTS + 2); // lock, staging, slots
-        assert_eq!(
-            records
-                .iter()
-                .map(|e| e.metadata().unwrap().len())
-                .sum::<u64>(),
-            STORAGE_LIMIT as u64
-        );
-        store.put(&base, &RgbaImage::new(320, 240)).unwrap();
+        let total_bytes: u64 = records.iter().map(|e| e.metadata().unwrap().len()).sum();
+        assert!(total_bytes <= STORAGE_LIMIT as u64);
+        // Max-size (320x240) compressed and uncompressed payloads roundtrip within bounds.
+        let max_key = Key::new(&fs::metadata(f.source("max.png", 12)).unwrap(), 320, 240);
+        let max_zlib = Payload::new(RgbaImage::from_pixel(320, 240, Rgba([12, 34, 56, 255])));
+        assert!(max_zlib.is_zlib());
+        store.put(&max_key, &max_zlib).unwrap();
+        assert_eq!(store.get(&max_key).unwrap().unwrap(), max_zlib);
+        let raw_payload = Payload::from_cached(320, 240, false, vec![42; 320 * 240 * 4]);
+        store.put(&max_key, &raw_payload).unwrap();
+        assert_eq!(store.get(&max_key).unwrap().unwrap(), raw_payload);
         assert!(!namespace.join(STAGING).exists());
         fs::write(namespace.join("keep-me"), b"unrelated").unwrap();
         let lock_inode = fs::metadata(namespace.join("lock")).unwrap().ino();
@@ -591,7 +626,7 @@ mod tests {
         let source = f.source("source.png", 255);
         let base = Key::new(&fs::metadata(source).unwrap(), 32, 24);
         let store = Store::open(&f.0, true).unwrap();
-        let image = RgbaImage::new(32, 24);
+        let payload = Payload::new(RgbaImage::new(32, 24));
         let mut keys = Vec::new();
         for value in 0..10000_u64 {
             let mut key = base.clone();
@@ -605,19 +640,19 @@ mod tests {
         }
         assert_eq!(keys.len(), WAYS + 1);
         for key in &keys[..WAYS] {
-            store.put(key, &image).unwrap();
+            store.put(key, &payload).unwrap();
         }
         for key in &keys[..WAYS] {
-            assert_eq!(store.get(key).unwrap(), Some(image.clone()));
+            assert_eq!(store.get(key).unwrap(), Some(payload.clone()));
         }
         // Another invocation fills a previously missed key while this one decodes;
         // insertion must replace that key, not consume a second slot for it.
         let concurrent = Store::open(&f.0, true).unwrap();
-        concurrent.put(&keys[0], &image).unwrap();
+        concurrent.put(&keys[0], &payload).unwrap();
         for key in &keys[..WAYS] {
             assert!(store.get(key).unwrap().is_some());
         }
-        store.put(&keys[WAYS], &image).unwrap();
+        store.put(&keys[WAYS], &payload).unwrap();
         assert!(store.get(&keys[WAYS]).unwrap().is_some());
         assert_eq!(
             keys.iter()
@@ -628,7 +663,7 @@ mod tests {
         // A malformed early candidate cannot mask a valid hit later in the set.
         let first =
             f.0.join(NAMESPACE)
-                .join(format!("{:02}.rgba", base.slots().start));
+                .join(format!("{:03}.kty", base.slots().start));
         fs::write(&first, b"broken").unwrap();
         assert_eq!(
             keys.iter()
@@ -639,41 +674,24 @@ mod tests {
     }
 
     #[test]
-    fn previous_slot_mapping_shares_the_same_bounded_namespace() {
+    fn obsolete_format_records_are_ignored_and_replaced() {
         let f = Fixture::new();
         let source = f.source("source.png", 255);
         let base = Key::new(&fs::metadata(source).unwrap(), 32, 24);
         let store = Store::open(&f.0, true).unwrap();
-        let mut previous = std::collections::HashMap::new();
-        for value in 0..256_u64 {
-            let mut key = base.clone();
-            key.0[16..24].copy_from_slice(&value.to_le_bytes());
-            let old_slot = crc32fast::hash(&key.0) as usize % SLOTS;
-            previous.insert(old_slot, key);
-        }
-        assert_eq!(previous.len(), SLOTS);
-        let image = RgbaImage::from_pixel(32, 24, Rgba([11, 22, 33, 255]));
-        // Reproduce the prior binary's valid record layout and direct slot rule.
-        for (slot, key) in &previous {
-            let mut bytes = key.0.to_vec();
-            bytes.extend(checksum(key, image.as_raw()).to_le_bytes());
-            bytes.extend(image.as_raw());
-            fs::write(f.0.join(NAMESPACE).join(format!("{slot:02}.rgba")), bytes).unwrap();
-        }
-        for (slot, key) in &previous {
-            assert_eq!(
-                store.get(key).unwrap().is_some(),
-                key.slots().contains(slot)
-            );
-        }
-        for key in previous.values() {
-            store.put(key, &image).unwrap();
-            assert_eq!(store.get(key).unwrap(), Some(image.clone()));
-        }
-        assert_eq!(
-            fs::read_dir(f.0.join(NAMESPACE)).unwrap().count(),
-            SLOTS + 1
-        );
+        let payload = Payload::new(RgbaImage::from_pixel(32, 24, Rgba([11, 22, 33, 255])));
+        // A valid-sized file carrying an older v3 magic in a v4 slot must miss.
+        let mut stale = base.clone();
+        stale.0[7] = b'3';
+        let mut bytes = stale.0.to_vec();
+        bytes.push(FLAG_ZLIB);
+        bytes.extend(checksum(&stale, FLAG_ZLIB, payload.bytes()).to_le_bytes());
+        bytes.extend(payload.bytes());
+        let slot = base.slots().start;
+        fs::write(f.0.join(NAMESPACE).join(format!("{slot:03}.kty")), bytes).unwrap();
+        assert_eq!(store.get(&base).unwrap(), None);
+        store.put(&base, &payload).unwrap();
+        assert_eq!(store.get(&base).unwrap(), Some(payload));
         clear(&f.0).unwrap();
         assert_eq!(fs::read_dir(f.0.join(NAMESPACE)).unwrap().count(), 1);
     }

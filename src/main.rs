@@ -4,6 +4,7 @@ mod cli;
 mod columns;
 mod display;
 mod entry;
+mod exif;
 mod extended;
 mod filetype;
 mod grid;
