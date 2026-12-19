@@ -5,15 +5,308 @@ use crate::{cli::Options, display::escape};
 use std::{
     ffi::{CStr, CString, OsStr},
     io::{self, Write},
-    os::unix::ffi::OsStrExt,
+    os::{fd::RawFd, unix::ffi::OsStrExt},
     path::Path,
 };
 
 const BUFFER_LIMIT: usize = 64 * 1024;
 const ENTRY_LIMIT: usize = 256;
 
-fn path_string(path: &Path) -> Option<CString> {
-    CString::new(path.as_os_str().as_bytes()).ok()
+/// Result of probing one entry for its compact `-l` extended-metadata marker.
+#[derive(Clone, Copy, Default)]
+pub struct Mark {
+    pub marker: Option<char>,
+    /// True only when `listxattr` succeeded with 0 bytes (or ENOTSUP), allowing
+    /// explicit `-@` to skip a duplicate `listxattr` syscall.
+    pub no_xattrs: bool,
+}
+
+/// Reusable per-directory path buffer and capability flags so explicit `-l`
+/// avoids per-entry `PathBuf`/`CString` allocations and redundant probes.
+pub struct Probe {
+    path_buf: Vec<u8>,
+    base_len: usize,
+    #[cfg(target_os = "macos")]
+    name_buf: Vec<u8>,
+    #[cfg(target_os = "macos")]
+    dirfd: Option<RawFd>,
+    xattr_unsupported: bool,
+    #[cfg(target_os = "macos")]
+    acl_unsupported: bool,
+}
+
+impl Probe {
+    pub fn new(dir: &Path, dirfd: Option<RawFd>) -> Self {
+        let mut path_buf = Vec::new();
+        let dir_bytes = dir.as_os_str().as_bytes();
+        if !dir_bytes.is_empty() {
+            path_buf.reserve(dir_bytes.len() + 64);
+            path_buf.extend_from_slice(dir_bytes);
+            if !dir_bytes.ends_with(b"/") {
+                path_buf.push(b'/');
+            }
+        }
+        let base_len = path_buf.len();
+        #[cfg(not(target_os = "macos"))]
+        let _ = dirfd;
+        Self {
+            path_buf,
+            base_len,
+            #[cfg(target_os = "macos")]
+            name_buf: Vec::new(),
+            #[cfg(target_os = "macos")]
+            dirfd,
+            xattr_unsupported: false,
+            #[cfg(target_os = "macos")]
+            acl_unsupported: false,
+        }
+    }
+
+    fn fill_path(&mut self, name: &OsStr) -> bool {
+        let bytes = name.as_bytes();
+        if bytes.contains(&0) {
+            return false;
+        }
+        self.path_buf.truncate(self.base_len);
+        self.path_buf.extend_from_slice(bytes);
+        self.path_buf.push(0);
+        true
+    }
+
+    fn prepare_path(&mut self, name: &OsStr) -> Option<&CStr> {
+        self.fill_path(name)
+            .then(|| CStr::from_bytes_with_nul(&self.path_buf).ok())
+            .flatten()
+    }
+
+    /// A compact marker; a failed optional probe never conceals the entry or its
+    /// ordinary stat metadata. Explicit expansions report unavailable metadata.
+    pub fn marker(&mut self, name: &OsStr, link: bool) -> Mark {
+        #[cfg(target_os = "linux")]
+        {
+            if self.xattr_unsupported {
+                return Mark {
+                    marker: None,
+                    no_xattrs: true,
+                };
+            }
+            let Some(path) = self.prepare_path(name) else {
+                return Mark::default();
+            };
+            // Single stack-buffered listxattr covers almost all files in one
+            // syscall (cutting SELinux hosts from 3 syscalls/file down to 1).
+            let mut stack = [0u8; 512];
+            let result = unsafe {
+                if link {
+                    libc::llistxattr(path.as_ptr(), stack.as_mut_ptr().cast(), stack.len())
+                } else {
+                    libc::listxattr(path.as_ptr(), stack.as_mut_ptr().cast(), stack.len())
+                }
+            };
+            if result == 0 {
+                return Mark {
+                    marker: None,
+                    no_xattrs: true,
+                };
+            }
+            if result > 0 {
+                let has_acl_name = stack[..result as usize].split(|&b| b == 0).any(|key| {
+                    key == b"system.posix_acl_access" || key == b"system.posix_acl_default"
+                });
+                let acl = has_acl_name
+                    && [c"system.posix_acl_access", c"system.posix_acl_default"]
+                        .iter()
+                        .any(|attr| attribute(path, attr, link, &mut []).unwrap_or(0) > 4);
+                return Mark {
+                    marker: Some(if acl { '+' } else { '@' }),
+                    no_xattrs: false,
+                };
+            }
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::ERANGE) => {
+                    let acl = [c"system.posix_acl_access", c"system.posix_acl_default"]
+                        .iter()
+                        .any(|attr| attribute(path, attr, link, &mut []).unwrap_or(0) > 4);
+                    Mark {
+                        marker: Some(if acl { '+' } else { '@' }),
+                        no_xattrs: false,
+                    }
+                }
+                Some(libc::ENOTSUP) => {
+                    self.xattr_unsupported = true;
+                    Mark {
+                        marker: None,
+                        no_xattrs: true,
+                    }
+                }
+                _ => Mark::default(),
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut no_xattrs = self.xattr_unsupported;
+            if !self.fill_path(name) {
+                return Mark::default();
+            }
+            if !self.xattr_unsupported {
+                let Some(path) = CStr::from_bytes_with_nul(&self.path_buf).ok() else {
+                    return Mark::default();
+                };
+                match list_attributes(path, link, &mut []) {
+                    Ok(n) if n > 0 => {
+                        return Mark {
+                            marker: Some('@'),
+                            no_xattrs: false,
+                        };
+                    }
+                    Ok(_) => no_xattrs = true,
+                    Err(e) if e.raw_os_error() == Some(libc::ENOTSUP) => {
+                        self.xattr_unsupported = true;
+                        no_xattrs = true;
+                    }
+                    Err(_) => no_xattrs = false,
+                }
+            }
+            if self.acl_unsupported {
+                return Mark {
+                    marker: None,
+                    no_xattrs,
+                };
+            }
+            // Fast path: check ATTR_CMN_EXTENDED_SECURITY with getattrlist[at]
+            // so files with no extended security skip acl_get_file/acl_free.
+            match self.has_extended_security(name, link) {
+                Ok(false) => {
+                    return Mark {
+                        marker: None,
+                        no_xattrs,
+                    };
+                }
+                Ok(true) => {}
+                Err(e) if e.raw_os_error() == Some(libc::ENOTSUP) => {
+                    self.acl_unsupported = true;
+                    return Mark {
+                        marker: None,
+                        no_xattrs,
+                    };
+                }
+                Err(_) => {
+                    return Mark {
+                        marker: None,
+                        no_xattrs,
+                    };
+                }
+            }
+            let Some(path) = CStr::from_bytes_with_nul(&self.path_buf).ok() else {
+                return Mark {
+                    marker: None,
+                    no_xattrs,
+                };
+            };
+            let marker = mac::Acl::get(path, link)
+                .ok()
+                .filter(|acl| acl.has_entries())
+                .map(|_| '+');
+            Mark { marker, no_xattrs }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn has_extended_security(&mut self, name: &OsStr, link: bool) -> io::Result<bool> {
+        #[repr(C)]
+        struct ExtSecBuf {
+            length: u32,
+            extsec: libc::attrreference_t,
+            _tail: [u8; 64],
+        }
+        let mut list = libc::attrlist {
+            bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+            reserved: 0,
+            commonattr: libc::ATTR_CMN_EXTENDED_SECURITY,
+            volattr: 0,
+            dirattr: 0,
+            fileattr: 0,
+            forkattr: 0,
+        };
+        let mut buf = ExtSecBuf {
+            length: 0,
+            extsec: libc::attrreference_t {
+                attr_dataoffset: 0,
+                attr_length: 0,
+            },
+            _tail: [0; 64],
+        };
+        let result = if let Some(dirfd) = self.dirfd {
+            let bytes = name.as_bytes();
+            if bytes.contains(&0) {
+                return Ok(false);
+            }
+            self.name_buf.clear();
+            self.name_buf.extend_from_slice(bytes);
+            self.name_buf.push(0);
+            let options = if link {
+                libc::FSOPT_NOFOLLOW as libc::c_ulong
+            } else {
+                0
+            };
+            // SAFETY: valid dirfd, NUL-terminated name, valid attrlist and buffer.
+            unsafe {
+                libc::getattrlistat(
+                    dirfd,
+                    self.name_buf.as_ptr().cast(),
+                    (&raw mut list).cast(),
+                    (&raw mut buf).cast(),
+                    std::mem::size_of::<ExtSecBuf>(),
+                    options,
+                )
+            }
+        } else {
+            let options = if link { libc::FSOPT_NOFOLLOW } else { 0 };
+            // SAFETY: self.path_buf was just NUL-terminated by prepare_path.
+            unsafe {
+                libc::getattrlist(
+                    self.path_buf.as_ptr().cast(),
+                    (&raw mut list).cast(),
+                    (&raw mut buf).cast(),
+                    std::mem::size_of::<ExtSecBuf>(),
+                    options,
+                )
+            }
+        };
+        if result == 0 {
+            Ok(buf.extsec.attr_length > 0)
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    pub fn write(
+        &mut self,
+        out: &mut impl Write,
+        name: &OsStr,
+        link: bool,
+        opts: &Options,
+        owners: &mut crate::metadata::FormatCache,
+        no_xattrs: bool,
+    ) -> io::Result<()> {
+        if !opts.xattrs && !opts.acl && !opts.context {
+            return Ok(());
+        }
+        let Some(path) = self.prepare_path(name) else {
+            return writeln!(out, "  metadata: unavailable");
+        };
+        if opts.xattrs && !no_xattrs {
+            write_attributes(out, path, link)?;
+        }
+        if opts.acl {
+            write_acl(out, path, link, opts.numeric, owners)?;
+        }
+        if opts.context {
+            write_context(out, path, link)?;
+        }
+        Ok(())
+    }
 }
 
 fn list_attributes(path: &CStr, link: bool, buffer: &mut [u8]) -> io::Result<usize> {
@@ -95,58 +388,6 @@ fn absent(error: &io::Error) -> bool {
             error.raw_os_error() == Some(libc::ENODATA)
         }
     }
-}
-
-/// A compact marker; a failed optional probe never conceals the entry or its
-/// ordinary stat metadata. Explicit expansions report unavailable metadata.
-pub fn marker(path: &Path, link: bool) -> Option<char> {
-    let path = path_string(path)?;
-    let attrs = list_attributes(&path, link, &mut []).unwrap_or(0) > 0;
-    #[cfg(target_os = "macos")]
-    {
-        if attrs {
-            return Some('@');
-        }
-        mac::Acl::get(&path, link)
-            .ok()
-            .filter(|acl| acl.has_entries())
-            .map(|_| '+')
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if !attrs {
-            return None;
-        }
-        let acl = [c"system.posix_acl_access", c"system.posix_acl_default"]
-            .iter()
-            .any(|name| attribute(&path, name, link, &mut []).unwrap_or(0) > 4);
-        Some(if acl { '+' } else { '@' })
-    }
-}
-
-pub fn write(
-    out: &mut impl Write,
-    path: &Path,
-    link: bool,
-    opts: &Options,
-    owners: &mut crate::metadata::FormatCache,
-) -> io::Result<()> {
-    if !opts.xattrs && !opts.acl && !opts.context {
-        return Ok(());
-    }
-    let Some(path) = path_string(path) else {
-        return writeln!(out, "  metadata: unavailable");
-    };
-    if opts.xattrs {
-        write_attributes(out, &path, link)?;
-    }
-    if opts.acl {
-        write_acl(out, &path, link, opts.numeric, owners)?;
-    }
-    if opts.context {
-        write_context(out, &path, link)?;
-    }
-    Ok(())
 }
 
 fn write_attributes(out: &mut impl Write, path: &CStr, link: bool) -> io::Result<()> {

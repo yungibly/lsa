@@ -1,7 +1,7 @@
 use crate::{
     cli::{IconStyle, Options},
-    display::filename,
-    entry::{Entry, Kind},
+    display::{filename, filename_width},
+    entry::{Details, Entry, Kind},
     filetype::Category,
     terminal::Terminal,
 };
@@ -13,7 +13,6 @@ use std::{
     io::{self, Write},
     path::{Component, Path},
 };
-use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Icons {
@@ -47,23 +46,50 @@ struct Prefix {
 /// Validated LS_COLORS rules. Type keys map directly; `*suffix` rules are
 /// indexed so lookups stay constant-time with the hundreds of rules that
 /// generated palettes (dircolors, vivid) contain. The last matching rule wins.
+/// Value strings are sliced from `raw` to avoid per-rule heap allocations.
 #[derive(Default)]
 struct Colors {
-    types: HashMap<&'static str, String>,
-    // Suffixes beginning with `.`, exact and ASCII-lowercased: (rule, code).
-    exact: HashMap<String, (usize, String)>,
-    folded: HashMap<String, (usize, String)>,
+    raw: String,
+    types: [Option<(u32, u32)>; TYPE_KEYS.len()],
+    // Populated only when at least one `*.` rule key contains ASCII uppercase.
+    exact: HashMap<Box<str>, (usize, u32, u32)>,
+    // ASCII-lowercased `*.` suffixes: (rule_index, value_start, value_end).
+    folded: HashMap<Box<str>, (usize, u32, u32)>,
     // Other literal suffixes such as `*~`, matched by comparison.
-    other: Vec<(usize, String, String)>,
+    other: Vec<(usize, Box<str>, u32, u32)>,
+    has_upper_keys: bool,
 }
 
 const TYPE_KEYS: [&str; 10] = ["di", "ln", "or", "mi", "pi", "so", "bd", "cd", "ex", "fi"];
+const TYPE_DI: usize = 0;
+const TYPE_LN: usize = 1;
+const TYPE_OR: usize = 2;
+const TYPE_MI: usize = 3;
+const TYPE_PI: usize = 4;
+const TYPE_SO: usize = 5;
+const TYPE_BD: usize = 6;
+const TYPE_CD: usize = 7;
+const TYPE_EX: usize = 8;
+const TYPE_FI: usize = 9;
 // Bounds on untrusted environment text: rule count and key/value length.
 const COLOR_RULES: usize = 4096;
 const COLOR_FIELD: usize = 64;
 
 impl Colors {
     fn read(&mut self, colors: &str) {
+        let base = self.raw.len();
+        self.raw.push_str(colors);
+        let needs_exact = self.has_upper_keys
+            || colors.split(':').take(COLOR_RULES).any(|rule| {
+                rule.split_once('=')
+                    .and_then(|(k, _)| k.strip_prefix("*."))
+                    .is_some_and(|s| s.bytes().any(|b| b.is_ascii_uppercase()))
+            });
+        if needs_exact && !self.has_upper_keys {
+            self.exact
+                .extend(self.folded.iter().map(|(k, &v)| (k.clone(), v)));
+            self.has_upper_keys = true;
+        }
         // Only bounded SGR values are accepted; environment text cannot inject
         // arbitrary terminal commands.
         for (index, rule) in colors.split(':').take(COLOR_RULES).enumerate() {
@@ -76,47 +102,75 @@ impl Colors {
             {
                 continue;
             }
+            let start = (value.as_ptr() as usize - colors.as_ptr() as usize + base) as u32;
+            let end = start + value.len() as u32;
             if let Some(suffix) = key.strip_prefix('*') {
                 if suffix.starts_with('.') {
-                    let rule = (index, value.to_owned());
-                    self.folded
-                        .insert(suffix.to_ascii_lowercase(), rule.clone());
-                    self.exact.insert(suffix.to_owned(), rule);
+                    let span = (index, start, end);
+                    let lowered: Box<str> = if suffix.bytes().any(|b| b.is_ascii_uppercase()) {
+                        suffix.to_ascii_lowercase().into_boxed_str()
+                    } else {
+                        Box::from(suffix)
+                    };
+                    self.folded.insert(lowered, span);
+                    if self.has_upper_keys {
+                        self.exact.insert(Box::from(suffix), span);
+                    }
                 } else if !suffix.is_empty() {
-                    self.other.push((index, suffix.into(), value.into()));
+                    self.other.push((index, Box::from(suffix), start, end));
                 }
-            } else if let Some(key) = TYPE_KEYS.iter().find(|k| **k == key) {
-                self.types.insert(key, value.into());
+            } else if let Some(slot) = TYPE_KEYS.iter().position(|k| *k == key) {
+                self.types[slot] = Some((start, end));
             }
         }
     }
 
-    fn get(&self, key: &str, default: &'static str) -> &str {
-        self.types.get(key).map_or(default, String::as_str)
+    #[inline]
+    fn slice(&self, start: u32, end: u32) -> &str {
+        &self.raw[start as usize..end as usize]
+    }
+
+    #[inline]
+    fn get(&self, slot: usize, default: &'static str) -> &str {
+        self.types[slot].map_or(default, |(start, end)| self.slice(start, end))
     }
 
     /// The last matching suffix rule. Exact case wins over an ASCII
     /// case-insensitive match (`*.jpg` also colors `PHOTO.JPG`).
     fn suffix(&self, name: &str) -> Option<&str> {
-        fn later<'a>(best: &mut Option<(usize, &'a str)>, index: usize, code: &'a str) {
-            if best.is_none_or(|(current, _)| index > current) {
-                *best = Some((index, code));
+        fn later(best: &mut Option<(usize, u32, u32)>, index: usize, start: u32, end: u32) {
+            if best.is_none_or(|(current, _, _)| index > current) {
+                *best = Some((index, start, end));
             }
         }
-        if self.exact.is_empty() && self.other.is_empty() {
+        if self.folded.is_empty() && self.other.is_empty() {
             return None;
         }
         let dots = || name.match_indices('.').map(|(at, _)| &name[at..]);
         let mut best = None;
-        for (index, code) in dots().filter_map(|suffix| self.exact.get(suffix)) {
-            later(&mut best, *index, code);
-        }
-        for (index, suffix, code) in &self.other {
-            if name.ends_with(suffix.as_str()) {
-                later(&mut best, *index, code);
+        if self.has_upper_keys {
+            for &(index, start, end) in dots().filter_map(|suffix| self.exact.get(suffix)) {
+                later(&mut best, index, start, end);
+            }
+        } else {
+            // Every key in `folded` is lowercase, so any all-lowercase suffix
+            // hitting `folded` is an exact match.
+            for &(index, start, end) in dots()
+                .filter(|suffix| !suffix.bytes().any(|b| b.is_ascii_uppercase()))
+                .filter_map(|suffix| self.folded.get(suffix))
+            {
+                later(&mut best, index, start, end);
             }
         }
-        if best.is_none() {
+        for &(index, ref suffix, start, end) in &self.other {
+            if name.ends_with(suffix.as_ref()) {
+                later(&mut best, index, start, end);
+            }
+        }
+        if best.is_none()
+            && !self.folded.is_empty()
+            && (self.has_upper_keys || name.bytes().any(|b| b.is_ascii_uppercase()))
+        {
             // Case-insensitive fallback; rule keys never exceed COLOR_FIELD.
             let mut buffer = [0; COLOR_FIELD];
             for suffix in dots().filter(|suffix| suffix.len() <= COLOR_FIELD) {
@@ -124,15 +178,15 @@ impl Colors {
                 folded.copy_from_slice(suffix.as_bytes());
                 folded.make_ascii_lowercase();
                 // ASCII lowercasing keeps valid UTF-8 valid.
-                if let Some((index, code)) = std::str::from_utf8(folded)
+                if let Some(&(index, start, end)) = std::str::from_utf8(folded)
                     .ok()
                     .and_then(|folded| self.folded.get(folded))
                 {
-                    later(&mut best, *index, code);
+                    later(&mut best, index, start, end);
                 }
             }
         }
-        best.map(|(_, code)| code)
+        best.map(|(_, start, end)| self.slice(start, end))
     }
 }
 
@@ -193,7 +247,7 @@ impl Style {
                     "▸"
                 }
             }
-            Kind::Link if entry.broken => {
+            Kind::Link if entry.broken() => {
                 if nerd {
                     "\u{f127}"
                 } else {
@@ -229,7 +283,7 @@ impl Style {
                 }
             }
             Kind::Unknown => "?",
-            Kind::File if entry.executable && entry.class.category == Category::File => {
+            Kind::File if entry.executable() && entry.class.category == Category::File => {
                 if nerd {
                     "\u{f489}"
                 } else {
@@ -259,16 +313,12 @@ impl Style {
 
     // Measure the same components that write_name streams, without building an
     // icon-prefixed String just to discard it after planning the columns.
-    // The separating space and ASCII classifier reset Unicode width state, so
-    // combining/emoji sequences cannot cross these component boundaries.
+    // All icons are verified width 1; the separating space and ASCII classifier
+    // reset Unicode width state, so sequences cannot cross these boundaries.
     pub fn label_width(&self, entry: &Entry) -> usize {
-        filename(&entry.name, self.quote_controls).width()
+        filename_width(&entry.name, self.quote_controls)
             + self.suffix(entry).len()
-            + if self.icons == Icons::None {
-                0
-            } else {
-                self.icon(entry).width() + 1
-            }
+            + if self.icons == Icons::None { 0 } else { 2 }
     }
 
     /// Names below a thumbnail retain classification and links, without a
@@ -295,23 +345,23 @@ impl Style {
             Kind::Link => "@",
             Kind::Pipe => "|",
             Kind::Socket => "=",
-            Kind::File if entry.executable => "*",
+            Kind::File if entry.executable() => "*",
             _ => "",
         }
     }
 
     fn code<'a>(&'a self, entry: &Entry) -> &'a str {
-        let (key, default) = match entry.kind {
-            Kind::Directory => ("di", "1;34"),
-            Kind::Link if entry.broken => ("or", "31"),
-            Kind::Link => ("ln", "36"),
-            Kind::Pipe => ("pi", "33"),
-            Kind::Socket => ("so", "35"),
-            Kind::BlockDevice => ("bd", "33"),
-            Kind::CharDevice => ("cd", "33"),
-            Kind::Unknown => ("fi", "31"),
-            Kind::File if entry.executable && entry.class.category == Category::File => {
-                ("ex", "32")
+        let (slot, default) = match entry.kind {
+            Kind::Directory => (TYPE_DI, "1;34"),
+            Kind::Link if entry.broken() => (TYPE_OR, "31"),
+            Kind::Link => (TYPE_LN, "36"),
+            Kind::Pipe => (TYPE_PI, "33"),
+            Kind::Socket => (TYPE_SO, "35"),
+            Kind::BlockDevice => (TYPE_BD, "33"),
+            Kind::CharDevice => (TYPE_CD, "33"),
+            Kind::Unknown => (TYPE_FI, "31"),
+            Kind::File if entry.executable() && entry.class.category == Category::File => {
+                (TYPE_EX, "32")
             }
             Kind::File => {
                 if let Some(code) = entry
@@ -322,7 +372,7 @@ impl Style {
                     return code;
                 }
                 (
-                    "fi",
+                    TYPE_FI,
                     // Ordinary files keep the terminal's default foreground,
                     // which stays readable on light and dark themes alike.
                     match entry.class.category {
@@ -335,76 +385,70 @@ impl Style {
                 )
             }
         };
-        self.colors.get(key, default)
+        self.colors.get(slot, default)
     }
 
     /// Color for a long listing's ` -> target`: dim, or `mi` when dangling.
     pub fn target_code(&self, entry: &Entry) -> &str {
-        if entry.broken {
-            self.colors.get("mi", "31")
+        if entry.broken() {
+            self.colors.get(TYPE_MI, "31")
         } else {
             "2"
         }
     }
 
-    /// Write a complete label. `dir` is the listing directory (empty for file
-    /// operands); it locates the entry for clickable links.
-    pub fn write_name(&self, out: &mut impl Write, dir: &Path, entry: &Entry) -> io::Result<()> {
-        let name = filename(&entry.name, self.quote_controls);
-        let (icon, space) = if self.icons == Icons::None {
-            ("", "")
-        } else {
-            (self.icon(entry), " ")
-        };
-        self.write_parts(out, dir, entry, &[icon, space, &name, self.suffix(entry)])
+    /// Pre-encode the listing directory's OSC 8 URI prefix once per listing.
+    pub fn for_dir<'a>(&'a self, dir: &'a Path) -> DirStyle<'a> {
+        let link_prefix = self
+            .hyperlinks
+            .as_ref()
+            .filter(|_| !dir.as_os_str().is_empty())
+            .map(|links| links.dir_prefix(dir));
+        DirStyle {
+            style: self,
+            dir,
+            link_prefix,
+        }
     }
 
-    fn prefix(&self, entry: &Entry) -> String {
+    #[cfg(test)]
+    pub fn write_name(&self, out: &mut impl Write, dir: &Path, entry: &Entry) -> io::Result<()> {
+        self.for_dir(dir).write_name(out, entry)
+    }
+
+    fn write_prefix(&self, entry: &Entry, details: &[Details], buf: &mut String) {
         use std::fmt::Write as _;
-        let mut prefix = String::new();
+        buf.clear();
+        if !self.prefix.inode && !self.prefix.blocks {
+            return;
+        }
+        let meta = entry.details(details);
         if self.prefix.inode {
-            match &entry.metadata {
-                Some(meta) => write!(prefix, "{} ", meta.inode).unwrap(),
-                None => prefix.push_str("? "),
+            match meta {
+                Some(meta) => write!(buf, "{} ", meta.inode).unwrap(),
+                None => buf.push_str("? "),
             }
         }
         if self.prefix.blocks {
-            if let Some(meta) = &entry.metadata {
+            if let Some(meta) = meta {
                 crate::metadata::allocated(
-                    &mut prefix,
+                    buf,
                     meta.blocks,
                     self.prefix.human,
                     self.prefix.kibibytes,
                 );
-                prefix.push(' ');
+                buf.push(' ');
             } else {
-                prefix.push_str("? ");
+                buf.push_str("? ");
             }
         }
-        prefix
     }
 
     /// Compact formats carry inode/allocation prefixes without selecting long
     /// output. Long listings write those fields themselves before the name.
-    pub fn entry_width(&self, entry: &Entry) -> usize {
-        self.prefix(entry).len() + self.label_width(entry)
-    }
-
-    pub fn write_entry(&self, out: &mut impl Write, dir: &Path, entry: &Entry) -> io::Result<()> {
-        out.write_all(self.prefix(entry).as_bytes())?;
-        self.write_name(out, dir, entry)
-    }
-
-    // Width calculation and wrapping always operate on plain text, before SGR
-    // or OSC framing. Wrapping calls this separately for each label fragment.
-    pub fn write_label(
-        &self,
-        out: &mut impl Write,
-        dir: &Path,
-        entry: &Entry,
-        text: &str,
-    ) -> io::Result<()> {
-        self.write_parts(out, dir, entry, &[text])
+    pub fn entry_width(&self, entry: &Entry, details: &[Details], buf: &mut String) -> usize {
+        self.write_prefix(entry, details, buf);
+        buf.len() + self.label_width(entry)
     }
 
     // Keep one SGR/OSC frame around the complete label while writing borrowed
@@ -413,6 +457,7 @@ impl Style {
         &self,
         out: &mut impl Write,
         dir: &Path,
+        link_prefix: Option<&[u8]>,
         entry: &Entry,
         parts: &[&str],
     ) -> io::Result<()> {
@@ -420,11 +465,13 @@ impl Style {
             return Ok(());
         }
         if let Some(links) = &self.hyperlinks {
-            links.open(out, dir, &entry.name)?;
+            links.open_with_prefix(out, dir, link_prefix, &entry.name)?;
         }
         let code = if self.color { self.code(entry) } else { "" };
         if !code.is_empty() {
-            write!(out, "\x1b[{code}m")?;
+            out.write_all(b"\x1b[")?;
+            out.write_all(code.as_bytes())?;
+            out.write_all(b"m")?;
         }
         for part in parts {
             out.write_all(part.as_bytes())?;
@@ -440,10 +487,61 @@ impl Style {
 
     pub fn paint(&self, out: &mut impl Write, code: &str, text: &str) -> io::Result<()> {
         if self.color && !code.is_empty() {
-            write!(out, "\x1b[{code}m{text}\x1b[0m")
+            out.write_all(b"\x1b[")?;
+            out.write_all(code.as_bytes())?;
+            out.write_all(b"m")?;
+            out.write_all(text.as_bytes())?;
+            out.write_all(b"\x1b[0m")
         } else {
             out.write_all(text.as_bytes())
         }
+    }
+}
+
+/// Directory-scoped styling with a pre-encoded OSC 8 URI prefix so large
+/// listings do not re-parse and percent-encode `dir` on every entry.
+pub struct DirStyle<'a> {
+    style: &'a Style,
+    dir: &'a Path,
+    link_prefix: Option<Vec<u8>>,
+}
+
+impl DirStyle<'_> {
+    pub fn write_name(&self, out: &mut impl Write, entry: &Entry) -> io::Result<()> {
+        let name = filename(&entry.name, self.style.quote_controls);
+        let (icon, space) = if self.style.icons == Icons::None {
+            ("", "")
+        } else {
+            (self.style.icon(entry), " ")
+        };
+        self.style.write_parts(
+            out,
+            self.dir,
+            self.link_prefix.as_deref(),
+            entry,
+            &[icon, space, &name, self.style.suffix(entry)],
+        )
+    }
+
+    pub fn write_entry(
+        &self,
+        out: &mut impl Write,
+        entry: &Entry,
+        details: &[Details],
+        prefix_buf: &mut String,
+    ) -> io::Result<()> {
+        self.style.write_prefix(entry, details, prefix_buf);
+        if !prefix_buf.is_empty() {
+            out.write_all(prefix_buf.as_bytes())?;
+        }
+        self.write_name(out, entry)
+    }
+
+    // Width calculation and wrapping always operate on plain text, before SGR
+    // or OSC framing. Wrapping calls this separately for each label fragment.
+    pub fn write_label(&self, out: &mut impl Write, entry: &Entry, text: &str) -> io::Result<()> {
+        self.style
+            .write_parts(out, self.dir, self.link_prefix.as_deref(), entry, &[text])
     }
 }
 
@@ -477,6 +575,48 @@ impl Hyperlinks {
             prefix,
             root: encoded_root,
         }
+    }
+
+    fn dir_prefix(&self, dir: &Path) -> Vec<u8> {
+        let mut out =
+            Vec::with_capacity(self.prefix.len() + self.root.len() + dir.as_os_str().len() + 2);
+        out.extend_from_slice(&self.prefix);
+        out.extend_from_slice(if dir.is_absolute() { b"/" } else { &self.root });
+        let mut separator = false;
+        for component in dir.components() {
+            let bytes = match component {
+                Component::Normal(part) => part.as_encoded_bytes(),
+                Component::ParentDir => b"..",
+                Component::RootDir | Component::CurDir | Component::Prefix(_) => continue,
+            };
+            if separator {
+                out.push(b'/');
+            }
+            write_uri_bytes(&mut out, bytes, false).unwrap();
+            separator = true;
+        }
+        if separator {
+            out.push(b'/');
+        }
+        out
+    }
+
+    fn open_with_prefix(
+        &self,
+        out: &mut impl Write,
+        dir: &Path,
+        dir_prefix: Option<&[u8]>,
+        name: &OsStr,
+    ) -> io::Result<()> {
+        if let Some(prefix) = dir_prefix {
+            let bytes = name.as_encoded_bytes();
+            if !bytes.is_empty() && bytes != b"." && bytes != b".." && !bytes.contains(&b'/') {
+                out.write_all(prefix)?;
+                write_uri_bytes(out, bytes, false)?;
+                return out.write_all(b"\x1b\\");
+            }
+        }
+        self.open(out, dir, name)
     }
 
     // `dir` is empty for a file operand, whose name is then its whole path.
@@ -527,6 +667,7 @@ fn write_uri_bytes(out: &mut impl Write, bytes: &[u8], path: bool) -> io::Result
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use unicode_width::UnicodeWidthStr;
 
     // Independent allocating reference for the streamed URI writer.
     fn file_url(path: &Path) -> String {
@@ -614,7 +755,7 @@ mod tests {
                         ] {
                             for name in names {
                                 let mut entry = Entry::new(name, kind);
-                                entry.executable = true;
+                                entry.set_executable(true);
                                 let text = label(&style, &entry);
                                 assert_eq!(style.label_width(&entry), text.width());
                                 let mut expected = Vec::new();
@@ -686,7 +827,7 @@ mod tests {
     #[test]
     fn dangling_links_stand_out_and_honor_orphan_colors() {
         let mut broken = entry("gone", Kind::Link);
-        broken.broken = true;
+        broken.set_broken(true);
         let working = entry("here", Kind::Link);
         let mut style = Style {
             color: true,
@@ -757,6 +898,18 @@ mod tests {
         capped.colors.read(&many.join(":"));
         assert_eq!(capped.code(&entry("a.n4095", Kind::File)), "1");
         assert_eq!(capped.code(&entry("a.late", Kind::File)), "");
+        // Lowercase-only palettes skip exact-map duplication while preserving
+        // exact-over-folded precedence on mixed-case multi-dot names.
+        let mut lower = Style {
+            color: true,
+            ..Style::default()
+        };
+        lower.colors.read("*.gz=31:*.tar.gz=32");
+        assert!(lower.colors.exact.is_empty());
+        assert_eq!(lower.code(&entry("a.tar.gz", Kind::File)), "32");
+        assert_eq!(lower.code(&entry("a.TAR.gz", Kind::File)), "31");
+        assert_eq!(lower.code(&entry("a.TAR.GZ", Kind::File)), "32");
+        assert_eq!(lower.code(&entry("a.txt", Kind::File)), "");
     }
     #[test]
     fn hyperlink_percent_encodes_raw_bytes_without_resolving_targets() {
@@ -800,6 +953,14 @@ mod tests {
                 format!("\x1b]8;;file://host{expected}\x1b\\").as_bytes(),
                 "{dir:?} {name:?}"
             );
+            if !dir.is_empty() {
+                let prefix = links.dir_prefix(Path::new(dir));
+                let mut fast = Vec::new();
+                links
+                    .open_with_prefix(&mut fast, Path::new(dir), Some(&prefix), OsStr::new(name))
+                    .unwrap();
+                assert_eq!(fast, out, "prefix mismatch for {dir:?} {name:?}");
+            }
         }
     }
 

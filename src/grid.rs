@@ -1,8 +1,8 @@
 use crate::{
     artwork::Icon,
     columns,
-    display::wrap,
-    entry::Entry,
+    display::{wrap, write_spaces},
+    entry::{Details, Entry},
     kitty, pool,
     preview::{self, Previews},
     style::Style,
@@ -59,6 +59,7 @@ pub fn write(
     out: &mut impl Write,
     dir: &Path,
     entries: &[Entry],
+    details: &[Details],
     geometry: Geometry,
     style: &Style,
     previews: Previews<'_, '_>,
@@ -105,6 +106,7 @@ pub fn write(
         }
         drawn += row.len();
     }
+    let dir_style = style.for_dir(dir);
     let cache = Mutex::new(cache);
     preview::decoding(&jobs, || {
         pool::ordered(
@@ -149,10 +151,11 @@ pub fn write(
                     for line in 0..lines {
                         for (entry, label) in row.iter().zip(&labels) {
                             let text = label.get(line).map(String::as_str).unwrap_or("");
-                            let left = (tile - text.width()) / 2;
-                            write!(out, "{:left$}", "")?;
-                            style.write_label(out, dir, entry, text)?;
-                            write!(out, "{:padding$}", "", padding = tile - text.width() - left)?;
+                            let width = text.width();
+                            let left = (tile - width) / 2;
+                            write_spaces(out, left)?;
+                            dir_style.write_label(out, entry, text)?;
+                            write_spaces(out, tile - width - left)?;
                         }
                         out.write_all(b"\r\n")?;
                     }
@@ -165,7 +168,8 @@ pub fn write(
                 if remaining.is_empty() {
                     return Ok(());
                 }
-                columns::Plan::across(remaining, term.cols, style).write(out, dir, remaining, style)
+                columns::Plan::across(remaining, details, term.cols, style)
+                    .write(out, dir, remaining, details, style)
             },
         )
     })

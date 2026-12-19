@@ -22,10 +22,9 @@ mod terminal;
 use std::{
     collections::HashSet,
     ffi::OsString,
-    fs,
     io::{self, BufWriter, Write},
     os::unix::fs::MetadataExt,
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
 /// Only active ancestor directories retain pending child names. A deep tree
@@ -45,7 +44,7 @@ fn main() -> std::process::ExitCode {
             return 2.into();
         }
     };
-    let mut out = BufWriter::with_capacity(16 * 1024, io::stdout().lock());
+    let mut out = BufWriter::with_capacity(64 * 1024, io::stdout().lock());
     let result = run(&opts, &mut out).and_then(|code| {
         out.flush()?;
         Ok(code)
@@ -140,14 +139,16 @@ fn run<W: Write>(opts: &cli::Options, out: &mut W) -> io::Result<u8> {
     let mut art = preview::Artwork::default();
     let mut owners = metadata::FormatCache::default();
     let mut explained = opts.layout_notice().is_some();
-    // `dir` holds the entries (empty for file operands); `path` names the
-    // listing in diagnostics.
+    // `listing.dir` holds the entries (empty for file operands); `path` names
+    // the listing in diagnostics.
     let mut render = |out: &mut W,
-                      dir: &Path,
-                      entries: &[entry::Entry],
+                      listing: &entry::Listing,
                       path: &std::ffi::OsStr,
                       choice: layout::Choice|
      -> io::Result<()> {
+        let dir = &listing.dir;
+        let entries = &listing.entries;
+        let details = &listing.details;
         // An explicit grid request this terminal cannot show gets one notice.
         if choice.unavailable
             && !opts.diagnose
@@ -191,6 +192,7 @@ fn run<W: Write>(opts: &cli::Options, out: &mut W) -> io::Result<u8> {
                 out,
                 dir,
                 entries,
+                details,
                 geometry,
                 &style,
                 preview::Previews {
@@ -201,15 +203,17 @@ fn run<W: Write>(opts: &cli::Options, out: &mut W) -> io::Result<u8> {
                 },
             ),
             layout::Layout::Columns => if opts.across {
-                columns::Plan::across(entries, term.cols, &style)
+                columns::Plan::across(entries, details, term.cols, &style)
             } else {
-                columns::Plan::new(entries, term.cols, &style)
+                columns::Plan::new(entries, details, term.cols, &style)
             }
-            .write(out, dir, entries, &style),
+            .write(out, dir, entries, details, &style),
             layout::Layout::Long => metadata::write(
                 out,
                 dir,
+                listing.dirfd.as_ref(),
                 entries,
+                details,
                 opts,
                 &style,
                 &mut owners,
@@ -220,8 +224,10 @@ fn run<W: Write>(opts: &cli::Options, out: &mut W) -> io::Result<u8> {
                     art: &mut art,
                 }),
             ),
-            layout::Layout::Lines => entry::write_text(out, dir, entries, &style),
-            layout::Layout::Commas => columns::write_commas(out, dir, entries, term.cols, &style),
+            layout::Layout::Lines => entry::write_text(out, dir, entries, details, &style),
+            layout::Layout::Commas => {
+                columns::write_commas(out, dir, entries, details, term.cols, &style)
+            }
         }
     };
     // Classification serves styling, layout and previews; plain pipes use none.
@@ -229,7 +235,7 @@ fn run<W: Write>(opts: &cli::Options, out: &mut W) -> io::Result<u8> {
     // Resolve every explicit operand before reading directory contents. Files
     // print together first, in the requested ordering, followed by directories.
     let mut files = entry::Listing::default();
-    let mut directories = Vec::new();
+    let mut directories = entry::Listing::default();
     let mut report = |errors: &[String]| {
         for error in errors {
             let _ = writeln!(io::stderr().lock(), "lsa: {error}");
@@ -240,9 +246,9 @@ fn run<W: Write>(opts: &cli::Options, out: &mut W) -> io::Result<u8> {
         let listing = entry::operand(path, opts, classify);
         report(&listing.errors);
         if listing.directory {
-            directories.extend(listing.entries);
+            directories.extend_entries(listing);
         } else {
-            files.entries.extend(listing.entries);
+            files.extend_entries(listing);
         }
     }
     if !files.entries.is_empty() {
@@ -254,22 +260,17 @@ fn run<W: Write>(opts: &cli::Options, out: &mut W) -> io::Result<u8> {
             !opts.diagnose && style.needs_mode(),
         );
         report(&files.errors);
-        render(
-            out,
-            Path::new(""),
-            &files.entries,
-            if files.entries.len() == 1 {
-                &files.entries[0].name
-            } else {
-                std::ffi::OsStr::new("(file operands)")
-            },
-            choice,
-        )?;
+        let label = if files.entries.len() == 1 {
+            files.entries[0].name.as_os_str()
+        } else {
+            std::ffi::OsStr::new("(file operands)")
+        };
+        render(out, &files, label, choice)?;
         printed = true;
     }
     drop(files);
-    entry::sort(&mut directories, opts);
-    let mut directories = directories.into_iter();
+    entry::sort(&mut directories.entries, &directories.details, opts);
+    let mut directories = directories.entries.into_iter();
     let mut frames: Vec<DirectoryFrame> = Vec::new();
     let mut ancestors = HashSet::new();
     'walk: loop {
@@ -286,10 +287,12 @@ fn run<W: Write>(opts: &cli::Options, out: &mut W) -> io::Result<u8> {
                 break 'walk;
             }
         };
-        let identity = if opts.recursive {
-            match fs::metadata(&path) {
-                Ok(meta) => {
-                    let identity = (meta.dev(), meta.ino());
+        let (identity, dirfd) = if opts.recursive {
+            match entry::open_directory(&path).and_then(|fd| {
+                let meta = fd.metadata()?;
+                Ok((fd, (meta.dev(), meta.ino())))
+            }) {
+                Ok((fd, identity)) => {
                     if ancestors.contains(&identity) {
                         report(&[format!(
                             "{}: recursive directory cycle",
@@ -297,7 +300,7 @@ fn run<W: Write>(opts: &cli::Options, out: &mut W) -> io::Result<u8> {
                         )]);
                         continue;
                     }
-                    Some(identity)
+                    (Some(identity), Some(fd))
                 }
                 Err(error) => {
                     report(&[format!("{}: {error}", display::escape(path.as_os_str()))]);
@@ -305,9 +308,9 @@ fn run<W: Write>(opts: &cli::Options, out: &mut W) -> io::Result<u8> {
                 }
             }
         } else {
-            None
+            (None, None)
         };
-        let mut listing = entry::read_directory(&path, opts, classify);
+        let mut listing = entry::read_directory(&path, dirfd, opts, classify);
         let choice = if listing.valid {
             if style.needs_mode() || term.kitty {
                 entry::resolve_links(&mut listing);
@@ -334,13 +337,7 @@ fn run<W: Write>(opts: &cli::Options, out: &mut W) -> io::Result<u8> {
             style.paint(out, "1;34", &display::escape(path.as_os_str()))?;
             writeln!(out, ":")?;
         }
-        render(
-            out,
-            &listing.dir,
-            &listing.entries,
-            path.as_os_str(),
-            choice,
-        )?;
+        render(out, &listing, path.as_os_str(), choice)?;
         printed = true;
         if let Some(identity) = identity {
             let children: Vec<_> = listing

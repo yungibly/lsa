@@ -1,4 +1,8 @@
-use crate::{entry::Entry, style::Style};
+use crate::{
+    display::write_spaces,
+    entry::{Details, Entry},
+    style::Style,
+};
 use std::{
     io::{self, Write},
     path::Path,
@@ -12,34 +16,52 @@ use std::{
 // fills rows left to right (column i % columns).
 fn plan(widths: &[usize], terminal_cols: usize, across: bool) -> (Vec<usize>, usize) {
     let available = terminal_cols.saturating_sub(1);
-    let min = widths.iter().copied().min().unwrap_or(0);
-    let max_columns = ((available + 2) / (min + 2)).min(widths.len()).min(64);
+    let (min, max) = widths
+        .iter()
+        .copied()
+        .fold((usize::MAX, 0), |(lo, hi), w| (lo.min(w), hi.max(w)));
+    let max_columns = if widths.len() <= 1 || max > available {
+        1
+    } else {
+        (1 + (available - max) / (min + 2))
+            .min(widths.len())
+            .min(64)
+    };
+    let mut cells = [0usize; 64];
     for columns in (2..=max_columns).rev() {
         let rows = widths.len().div_ceil(columns);
         // Down columns, fewer may be needed; that count is tried on its own.
         if !across && widths.len().div_ceil(rows) != columns {
             continue;
         }
-        let mut cells = vec![0; columns];
         let mut used = 2 * (columns - 1);
-        for (i, &width) in widths.iter().enumerate() {
-            let cell = &mut cells[if across { i % columns } else { i / rows }];
-            if width > *cell {
-                used += width - *cell;
-                *cell = width;
+        if !across {
+            for (col, chunk) in widths.chunks(rows).enumerate() {
+                let width = chunk.iter().copied().max().unwrap_or(0);
+                cells[col] = width;
+                used += width;
+                if used > available {
+                    break;
+                }
             }
-            if used > available {
-                break;
+        } else {
+            cells[..columns].fill(0);
+            for (i, &width) in widths.iter().enumerate() {
+                let cell = &mut cells[i % columns];
+                if width > *cell {
+                    used += width - *cell;
+                    *cell = width;
+                }
+                if used > available {
+                    break;
+                }
             }
         }
         if used <= available {
-            return (cells, rows);
+            return (cells[..columns].to_vec(), rows);
         }
     }
-    (
-        vec![widths.iter().copied().max().unwrap_or(0)],
-        widths.len(),
-    )
+    (vec![max], widths.len())
 }
 
 pub struct Plan {
@@ -51,18 +73,38 @@ pub struct Plan {
 
 impl Plan {
     /// Compact columns filled down, like `ls -C`.
-    pub fn new(entries: &[Entry], terminal_cols: usize, style: &Style) -> Self {
-        Self::with(entries, terminal_cols, style, false)
+    pub fn new(
+        entries: &[Entry],
+        details: &[Details],
+        terminal_cols: usize,
+        style: &Style,
+    ) -> Self {
+        Self::with(entries, details, terminal_cols, style, false)
     }
 
     /// Compact columns filled across rows, like `ls -x`; also the order a
     /// gallery continues in once its image budget runs out.
-    pub fn across(entries: &[Entry], terminal_cols: usize, style: &Style) -> Self {
-        Self::with(entries, terminal_cols, style, true)
+    pub fn across(
+        entries: &[Entry],
+        details: &[Details],
+        terminal_cols: usize,
+        style: &Style,
+    ) -> Self {
+        Self::with(entries, details, terminal_cols, style, true)
     }
 
-    fn with(entries: &[Entry], terminal_cols: usize, style: &Style, across: bool) -> Self {
-        let widths: Vec<_> = entries.iter().map(|e| style.entry_width(e)).collect();
+    fn with(
+        entries: &[Entry],
+        details: &[Details],
+        terminal_cols: usize,
+        style: &Style,
+        across: bool,
+    ) -> Self {
+        let mut buf = String::new();
+        let widths: Vec<_> = entries
+            .iter()
+            .map(|e| style.entry_width(e, details, &mut buf))
+            .collect();
         let (cells, rows) = plan(&widths, terminal_cols, across);
         Self {
             widths,
@@ -77,9 +119,12 @@ impl Plan {
         out: &mut impl Write,
         dir: &Path,
         entries: &[Entry],
+        details: &[Details],
         style: &Style,
     ) -> io::Result<()> {
         let columns = self.cells.len();
+        let dir_style = style.for_dir(dir);
+        let mut prefix = String::new();
         for row in 0..self.rows {
             for column in 0..columns {
                 let (index, next) = if self.across {
@@ -90,13 +135,13 @@ impl Plan {
                 let Some(entry) = entries.get(index) else {
                     break;
                 };
-                style.write_entry(out, dir, entry)?;
+                dir_style.write_entry(out, entry, details, &mut prefix)?;
                 if column + 1 < columns && next < entries.len() {
                     let padding = self.cells[column] - self.widths[index] + 2;
-                    write!(out, "{:padding$}", "")?;
+                    write_spaces(out, padding)?;
                 }
             }
-            writeln!(out)?;
+            out.write_all(b"\n")?;
         }
         Ok(())
     }
@@ -107,27 +152,30 @@ pub fn write_commas(
     out: &mut impl Write,
     dir: &Path,
     entries: &[Entry],
+    details: &[Details],
     terminal_cols: usize,
     style: &Style,
 ) -> io::Result<()> {
     let available = terminal_cols.saturating_sub(1);
+    let dir_style = style.for_dir(dir);
+    let mut prefix = String::new();
     let mut used = 0usize;
     for (index, entry) in entries.iter().enumerate() {
-        let width = style.entry_width(entry);
+        let width = style.entry_width(entry, details, &mut prefix);
         if index > 0 {
             if used.saturating_add(2).saturating_add(width) > available {
-                writeln!(out, ",")?;
+                out.write_all(b",\n")?;
                 used = 0;
             } else {
-                write!(out, ", ")?;
+                out.write_all(b", ")?;
                 used += 2;
             }
         }
-        style.write_entry(out, dir, entry)?;
+        dir_style.write_entry(out, entry, details, &mut prefix)?;
         used = used.saturating_add(width);
     }
     if !entries.is_empty() {
-        writeln!(out)?;
+        out.write_all(b"\n")?;
     }
     Ok(())
 }
@@ -145,12 +193,12 @@ mod tests {
             .collect();
         let style = Style::default();
         let plan = if across {
-            Plan::across(&entries, cols, &style)
+            Plan::across(&entries, &[], cols, &style)
         } else {
-            Plan::new(&entries, cols, &style)
+            Plan::new(&entries, &[], cols, &style)
         };
         let mut out = Vec::new();
-        plan.write(&mut out, Path::new(""), &entries, &style)
+        plan.write(&mut out, Path::new(""), &entries, &[], &style)
             .unwrap();
         String::from_utf8(out).unwrap()
     }

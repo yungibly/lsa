@@ -247,8 +247,22 @@ fn darwin_acls_and_file_flags_are_reported_without_opening_contents() {
     assert_eq!(result, 0, "{error}");
     let output = f.run(&["-e", "data"]);
     assert!(
+        output.split_whitespace().next().unwrap().ends_with('+'),
+        "{output}"
+    );
+    assert!(
         output.contains("uuid:12121212-1212-1212-1212-121212121212 allow read"),
         "{output}"
+    );
+    fs::write(f.0.join("plain"), b"content").unwrap();
+    let plain_mode = f.run(&["-l", "plain"]);
+    assert!(
+        !plain_mode
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .ends_with(['+', '@']),
+        "{plain_mode}"
     );
     if has_user_uuid {
         let owner = output

@@ -1,8 +1,8 @@
 use crate::{
     artwork::Icon,
     cli::{Options, Time},
-    display::escape,
-    entry::{Entry, Kind},
+    display::{escape, write_spaces},
+    entry::{Details, Entry, Kind},
     kitty, pool,
     preview::{self, Previews},
     style::Style,
@@ -11,6 +11,7 @@ use std::{
     fmt::Write as _,
     fs,
     io::{self, Write},
+    os::fd::AsRawFd,
     path::Path,
     sync::Mutex,
 };
@@ -191,31 +192,106 @@ impl FormatCache {
     }
 }
 
+#[inline]
+fn decimal_digits(n: u64) -> usize {
+    n.checked_ilog10().unwrap_or(0) as usize + 1
+}
+
 impl Field {
+    /// Display width for pass-1 alignment without formatting pure-ASCII fixed
+    /// or integer columns, and using cached display widths for owners.
+    fn width(
+        self,
+        scratch: &mut String,
+        entry: &Entry,
+        details: &[Details],
+        opts: &Options,
+        owners: &mut FormatCache,
+        time: Option<Timestamp>,
+    ) -> usize {
+        let Some(m) = entry.details(details) else {
+            return 1;
+        };
+        match self {
+            Self::Mode => 10,
+            Self::Links => decimal_digits(m.links),
+            Self::User => owners.name_with_width(m.uid, false).1,
+            Self::Group => owners.name_with_width(m.gid, true).1,
+            Self::Uid => decimal_digits(u64::from(m.uid)),
+            Self::Gid => decimal_digits(u64::from(m.gid)),
+            Self::Inode => decimal_digits(m.inode),
+            Self::Modified => time_width(time, opts.twelve_hour),
+            Self::Size if entry.kind == Kind::Directory => 1,
+            Self::Size if matches!(entry.kind, Kind::BlockDevice | Kind::CharDevice) => {
+                decimal_digits(libc::major(m.rdev as libc::dev_t) as u64)
+                    + 1
+                    + decimal_digits(libc::minor(m.rdev as libc::dev_t) as u64)
+            }
+            Self::Size => {
+                scratch.clear();
+                size(scratch, m.len, opts.human);
+                scratch.len()
+            }
+            Self::Allocated => {
+                scratch.clear();
+                allocated(scratch, m.blocks, opts.human, opts.kibibytes);
+                scratch.len()
+            }
+            Self::Flags => {
+                if m.flags == 0 {
+                    1
+                } else {
+                    scratch.clear();
+                    file_flags(scratch, m.flags);
+                    scratch.len()
+                }
+            }
+        }
+    }
+
+    /// Format `self` into `out` and return its terminal display width.
     fn value(
         self,
         out: &mut String,
         entry: &Entry,
+        details: &[Details],
         opts: &Options,
         owners: &mut FormatCache,
         time: Option<Timestamp>,
-    ) {
+    ) -> usize {
         out.clear();
-        let Some(m) = &entry.metadata else {
+        let Some(m) = entry.details(details) else {
             out.push('?');
-            return;
+            return 1;
         };
         match self {
-            Self::Mode => permissions(out, m.mode),
-            Self::Links => write!(out, "{}", m.links).unwrap(),
+            Self::Mode => {
+                permissions(out, m.mode);
+                out.len()
+            }
+            Self::Links => {
+                write!(out, "{}", m.links).unwrap();
+                out.len()
+            }
             Self::User | Self::Group => {
                 let id = if self == Self::Group { m.gid } else { m.uid };
-                out.push_str(owners.name(id, self == Self::Group));
+                let (name, width) = owners.name_with_width(id, self == Self::Group);
+                out.push_str(name);
+                width
             }
-            Self::Uid => write!(out, "{}", m.uid).unwrap(),
-            Self::Gid => write!(out, "{}", m.gid).unwrap(),
+            Self::Uid => {
+                write!(out, "{}", m.uid).unwrap();
+                out.len()
+            }
+            Self::Gid => {
+                write!(out, "{}", m.gid).unwrap();
+                out.len()
+            }
             // A directory's byte count describes its index, not its contents.
-            Self::Size if entry.kind == Kind::Directory => out.push('-'),
+            Self::Size if entry.kind == Kind::Directory => {
+                out.push('-');
+                1
+            }
             Self::Size if matches!(entry.kind, Kind::BlockDevice | Kind::CharDevice) => {
                 write!(
                     out,
@@ -224,12 +300,28 @@ impl Field {
                     libc::minor(m.rdev as libc::dev_t)
                 )
                 .unwrap();
+                out.len()
             }
-            Self::Size => size(out, m.len, opts.human),
-            Self::Allocated => allocated(out, m.blocks, opts.human, opts.kibibytes),
-            Self::Inode => write!(out, "{}", m.inode).unwrap(),
-            Self::Modified => format_time(out, time, opts.twelve_hour),
-            Self::Flags => file_flags(out, m.flags),
+            Self::Size => {
+                size(out, m.len, opts.human);
+                out.len()
+            }
+            Self::Allocated => {
+                allocated(out, m.blocks, opts.human, opts.kibibytes);
+                out.len()
+            }
+            Self::Inode => {
+                write!(out, "{}", m.inode).unwrap();
+                out.len()
+            }
+            Self::Modified => {
+                format_time(out, time, opts.twelve_hour);
+                out.len()
+            }
+            Self::Flags => {
+                file_flags(out, m.flags);
+                out.len()
+            }
         }
     }
 }
@@ -252,16 +344,45 @@ pub fn parse_fields(list: &str) -> Result<Vec<Field>, String> {
     Ok(fields)
 }
 
-pub fn write(
-    out: &mut impl Write,
+fn write_mode_colored(out: &mut impl Write, text: &str) -> io::Result<()> {
+    // One SGR per run of equally colored ASCII bytes, then a single reset:
+    // each switch resets, so dim never carries.
+    let bytes = text.as_bytes();
+    let code_for = |b: u8| match b {
+        b'r' => b"33".as_slice(),
+        b'w' => b"31",
+        b'x' | b's' | b't' => b"32",
+        b'-' => b"2",
+        _ => b"36",
+    };
+    let mut start = 0;
+    while start < bytes.len() {
+        let code = code_for(bytes[start]);
+        let mut end = start + 1;
+        while end < bytes.len() && code_for(bytes[end]) == code {
+            end += 1;
+        }
+        out.write_all(b"\x1b[0;")?;
+        out.write_all(code)?;
+        out.write_all(b"m")?;
+        out.write_all(&bytes[start..end])?;
+        start = end;
+    }
+    out.write_all(b"\x1b[0m")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn write<W: Write>(
+    out: &mut W,
     dir: &Path,
+    dirfd: Option<&fs::File>,
     entries: &[Entry],
+    details: &[Details],
     opts: &Options,
     style: &Style,
     owners: &mut FormatCache,
     previews: Option<Previews<'_, '_>>,
 ) -> io::Result<()> {
-    use unicode_width::UnicodeWidthStr;
     let fields = &selected(opts);
     // Reuse field storage across alignment and output; retain no formatted
     // metadata strings per entry, including numeric account-cache fallbacks.
@@ -284,15 +405,21 @@ pub fn write(
             Time::Accessed => "Accessed",
         },
     };
+    let mut probe =
+        (opts.long && fields.contains(&Field::Mode) || opts.xattrs || opts.acl || opts.context)
+            .then(|| crate::extended::Probe::new(dir, dirfd.map(AsRawFd::as_raw_fd)));
     // Fuller, explicitly requested listings include optional metadata markers;
     // the automatic compact long view keeps its original stat-only cost.
     let markers: Vec<_> = if opts.long && fields.contains(&Field::Mode) {
+        let probe = probe.as_mut().unwrap();
         entries
             .iter()
             .map(|entry| {
-                entry.metadata.as_ref().and_then(|_| {
-                    crate::extended::marker(&entry.path(dir), entry.kind == Kind::Link)
-                })
+                if entry.has_details() {
+                    probe.marker(&entry.name, entry.kind == Kind::Link)
+                } else {
+                    crate::extended::Mark::default()
+                }
             })
             .collect()
     } else {
@@ -306,8 +433,7 @@ pub fn write(
             .iter()
             .map(|entry| {
                 entry
-                    .metadata
-                    .as_ref()
+                    .details(details)
                     .and_then(|m| owners.timestamp(m.modified))
             })
             .collect()
@@ -315,47 +441,48 @@ pub fn write(
         Vec::new()
     };
     for (row, entry) in entries.iter().enumerate() {
+        let time = times.get(row).copied().flatten();
+        let marker = markers.get(row).and_then(|m| m.marker);
         for (i, field) in fields.iter().enumerate() {
-            let width = if *field == Field::Modified && entry.metadata.is_some() {
-                time_width(times[row], opts.twelve_hour)
-            } else {
-                field.value(&mut value, entry, opts, owners, None);
-                if *field == Field::Mode
-                    && let Some(marker) = markers.get(row).copied().flatten()
-                {
-                    value.push(marker);
-                }
-                value.width()
-            };
+            let mut width = field.width(&mut value, entry, details, opts, owners, time);
+            if *field == Field::Mode && entry.has_details() && marker.is_some() {
+                width += 1;
+            }
             widths[i] = widths[i].max(width);
         }
     }
     if opts.long && !dir.as_os_str().is_empty() && opts.fields.is_empty() && !opts.header {
         let blocks = entries
             .iter()
-            .filter_map(|e| e.metadata.as_ref())
-            .fold(0_u64, |total, details| total.saturating_add(details.blocks));
+            .filter_map(|e| e.details(details))
+            .fold(0_u64, |total, d| total.saturating_add(d.blocks));
         value.clear();
         allocated(&mut value, blocks, opts.human, opts.kibibytes);
-        writeln!(out, "total {value}")?;
+        out.write_all(b"total ")?;
+        out.write_all(value.as_bytes())?;
+        out.write_all(b"\n")?;
     }
     if opts.header {
         for (i, field) in fields.iter().enumerate() {
-            widths[i] = widths[i].max(heading(*field).width());
+            // All headings are pure ASCII.
+            widths[i] = widths[i].max(heading(*field).len());
             value.clear();
             write!(value, "{:<width$}", heading(*field), width = widths[i]).unwrap();
             style.paint(out, "1;4", &value)?;
-            write!(out, " ")?;
+            out.write_all(b" ")?;
         }
         style.paint(out, "1;4", "Name")?;
-        writeln!(out)?;
+        out.write_all(b"\n")?;
     }
     let metadata_width = widths[..fields.len()].iter().sum::<usize>() + fields.len();
+    let dir_style = style.for_dir(dir);
+    let mut link_buf = Vec::new();
+    let mut target_buf = String::new();
     // One-row miniatures add no height. Each occupies the name's icon gutter,
     // and narrow terminals retain the ordinary complete text listing.
     let mut mini = None;
     let mut jobs = Vec::new();
-    let mut attempts = vec![false; entries.len()];
+    let mut attempts = Vec::new();
     let mut none = crate::cache::Cache::new(None);
     let (cache, mut art) = match previews {
         Some(Previews {
@@ -380,6 +507,7 @@ pub fn write(
                 // Settle attempts in listing order first, exactly as drawing
                 // would, so workers can decode ahead without changing output.
                 let bytes = kitty::byte_len(w, h, 3, 1);
+                attempts.resize(entries.len(), false);
                 for (attempt, entry) in attempts.iter_mut().zip(entries) {
                     if entry.candidate() && budget.begin(bytes) {
                         budget.placed(bytes);
@@ -397,6 +525,115 @@ pub fn write(
         }
         None => (&mut none, None),
     };
+    let mut write_row = |out: &mut W,
+                         row: usize,
+                         entry: &Entry,
+                         image: Option<Result<kitty::Payload, ()>>,
+                         art: &mut Option<&mut preview::Artwork>|
+     -> io::Result<()> {
+        if image.is_some() {
+            // Scroll before placement, then write this entry into the
+            // reserved line. Do not print spaces over the image cells.
+            out.write_all(b"\r\n\x1b[1A\r")?;
+        }
+        let mark = markers.get(row).copied().unwrap_or_default();
+        let time = times.get(row).copied().flatten();
+        for (i, field) in fields.iter().enumerate() {
+            let mut width = field.value(&mut value, entry, details, opts, owners, time);
+            if *field == Field::Mode
+                && let Some(marker) = mark.marker
+            {
+                value.push(marker);
+                width += 1;
+            }
+            let padding = widths[i] - width;
+            let right = matches!(
+                field,
+                Field::Links
+                    | Field::Uid
+                    | Field::Gid
+                    | Field::Size
+                    | Field::Allocated
+                    | Field::Inode
+            );
+            if right && padding > 0 {
+                write_spaces(out, padding)?;
+            }
+            if *field == Field::Mode && style.color {
+                write_mode_colored(out, &value)?;
+            } else {
+                style.paint(
+                    out,
+                    match field {
+                        Field::Size | Field::Allocated => "32",
+                        Field::Modified => "2",
+                        Field::User | Field::Group | Field::Uid | Field::Gid => "33",
+                        _ => "2",
+                    },
+                    &value,
+                )?;
+            }
+            if !right && padding > 0 {
+                write_spaces(out, padding)?;
+            }
+            out.write_all(b" ")?;
+        }
+        if let Some((w, h)) = mini {
+            if let Some(image) = image {
+                match &image {
+                    Ok(payload) => payload.write(out, 3, 1)?,
+                    Err(()) => art
+                        .as_deref_mut()
+                        .expect("previews supply artwork")
+                        .get(Icon::Error, w, h, style.color)
+                        .write(out, 3, 1)?,
+                }
+                write!(out, "\x1b[{}G", metadata_width + 5)?;
+            } else if style.icons != crate::style::Icons::None {
+                // Every icon is verified width 1, so the 4-cell gutter needs 3 spaces.
+                dir_style.write_label(out, entry, style.icon(entry))?;
+                out.write_all(b"   ")?;
+            } else {
+                out.write_all(b"    ")?;
+            }
+            dir_style.write_label(out, entry, &style.name(entry))?;
+        } else {
+            dir_style.write_name(out, entry)?;
+        }
+        if entry.kind == Kind::Link {
+            target_buf.clear();
+            target_buf.push_str(" -> ");
+            match crate::entry::read_link(dirfd, dir, &entry.name, &mut link_buf) {
+                Ok(p) => {
+                    target_buf.push_str(&crate::display::filename(
+                        p.as_os_str(),
+                        opts.quote_controls,
+                    ));
+                }
+                Err(_) => target_buf.push('?'),
+            }
+            style.paint(out, style.target_code(entry), &target_buf)?;
+        }
+        out.write_all(b"\n")?;
+        if opts.xattrs || opts.acl || opts.context {
+            probe.as_mut().unwrap().write(
+                out,
+                &entry.name,
+                entry.kind == Kind::Link,
+                opts,
+                owners,
+                mark.no_xattrs,
+            )?;
+        }
+        Ok(())
+    };
+    // Skip worker pool setup completely when no miniatures are being drawn.
+    if jobs.is_empty() {
+        for (row, entry) in entries.iter().enumerate() {
+            write_row(out, row, entry, None, &mut art)?;
+        }
+        return Ok(());
+    }
     let cache = Mutex::new(cache);
     preview::decoding(&jobs, || {
         pool::ordered(
@@ -415,118 +652,7 @@ pub fn write(
                     } else {
                         None
                     };
-                    if image.is_some() {
-                        // Scroll before placement, then write this entry into the
-                        // reserved line. Do not print spaces over the image cells.
-                        out.write_all(b"\r\n\x1b[1A\r")?;
-                    }
-                    for (i, field) in fields.iter().enumerate() {
-                        field.value(
-                            &mut value,
-                            entry,
-                            opts,
-                            owners,
-                            times.get(row).copied().flatten(),
-                        );
-                        if *field == Field::Mode
-                            && let Some(marker) = markers.get(row).copied().flatten()
-                        {
-                            value.push(marker);
-                        }
-                        let padding = widths[i] - value.width();
-                        let right = matches!(
-                            field,
-                            Field::Links
-                                | Field::Uid
-                                | Field::Gid
-                                | Field::Size
-                                | Field::Allocated
-                                | Field::Inode
-                        );
-                        if right {
-                            write!(out, "{:padding$}", "")?;
-                        }
-                        if *field == Field::Mode && style.color {
-                            // One SGR per run of equally colored characters, then a
-                            // single reset: each switch resets, so dim never carries.
-                            let mut current = "";
-                            for c in value.chars() {
-                                let code = match c {
-                                    'r' => "33",
-                                    'w' => "31",
-                                    'x' | 's' | 't' => "32",
-                                    '-' => "2",
-                                    _ => "36",
-                                };
-                                if code != current {
-                                    write!(out, "\x1b[0;{code}m")?;
-                                    current = code;
-                                }
-                                out.write_all(c.encode_utf8(&mut [0; 4]).as_bytes())?;
-                            }
-                            out.write_all(b"\x1b[0m")?;
-                        } else {
-                            style.paint(
-                                out,
-                                match field {
-                                    Field::Size | Field::Allocated => "32",
-                                    Field::Modified => "2",
-                                    Field::User | Field::Group | Field::Uid | Field::Gid => "33",
-                                    _ => "2",
-                                },
-                                &value,
-                            )?;
-                        }
-                        if !right {
-                            write!(out, "{:padding$}", "")?;
-                        }
-                        write!(out, " ")?;
-                    }
-                    if let Some((w, h)) = mini {
-                        if let Some(image) = image {
-                            match &image {
-                                Ok(payload) => payload.write(out, 3, 1)?,
-                                Err(()) => art
-                                    .as_deref_mut()
-                                    .expect("previews supply artwork")
-                                    .get(Icon::Error, w, h, style.color)
-                                    .write(out, 3, 1)?,
-                            }
-                            write!(out, "\x1b[{}G", metadata_width + 5)?;
-                        } else if style.icons != crate::style::Icons::None {
-                            style.write_label(out, dir, entry, style.icon(entry))?;
-                            write!(
-                                out,
-                                "{:padding$}",
-                                "",
-                                padding = 4 - style.icon(entry).width()
-                            )?;
-                        } else {
-                            write!(out, "    ")?;
-                        }
-                        style.write_label(out, dir, entry, &style.name(entry))?;
-                    } else {
-                        style.write_name(out, dir, entry)?;
-                    }
-                    if entry.kind == Kind::Link {
-                        let target = fs::read_link(entry.path(dir))
-                            .map(|p| {
-                                crate::display::filename(p.as_os_str(), opts.quote_controls)
-                                    .into_owned()
-                            })
-                            .unwrap_or_else(|_| "?".into());
-                        style.paint(out, style.target_code(entry), &format!(" -> {target}"))?;
-                    }
-                    writeln!(out)?;
-                    if opts.xattrs || opts.acl || opts.context {
-                        crate::extended::write(
-                            out,
-                            &entry.path(dir),
-                            entry.kind == Kind::Link,
-                            opts,
-                            owners,
-                        )?;
-                    }
+                    write_row(out, row, entry, image, &mut art)?;
                 }
                 Ok(())
             },
@@ -749,7 +875,9 @@ mod tests {
         write(
             &mut out,
             Path::new(""),
+            None,
             &[entry],
+            &[],
             &opts,
             &Style::default(),
             &mut FormatCache::default(),
@@ -780,25 +908,24 @@ mod tests {
     }
     #[test]
     fn directories_show_no_byte_size_and_mode_colors_switch_per_run() {
-        let details = |mode: u32| {
-            Some(Box::new(crate::entry::Details {
-                mode,
-                uid: 0,
-                gid: 0,
-                len: 736,
-                links: 1,
-                inode: 0,
-                blocks: 0,
-                rdev: 0,
-                flags: 0,
-                modified: 0,
-                modified_nsec: 0,
-            }))
+        let details = |mode: u32| Details {
+            mode,
+            uid: 0,
+            gid: 0,
+            len: 736,
+            links: 1,
+            inode: 0,
+            blocks: 0,
+            rdev: 0,
+            flags: 0,
+            modified: 0,
+            modified_nsec: 0,
         };
+        let store = vec![details(0o040755), details(0o100644)];
         let mut folder = Entry::new("folder", Kind::Directory);
-        folder.metadata = details(0o040755);
+        folder.details = 0;
         let mut file = Entry::new("file", Kind::File);
-        file.metadata = details(0o100644);
+        file.details = 1;
         let opts = Options {
             long: true,
             human: true,
@@ -809,7 +936,9 @@ mod tests {
         write(
             &mut out,
             Path::new(""),
+            None,
             &[folder, file],
+            &store,
             &opts,
             &Style::default(),
             &mut FormatCache::default(),
@@ -820,7 +949,7 @@ mod tests {
         let mut style = Style::default();
         style.color = true;
         let mut file = Entry::new("file", Kind::File);
-        file.metadata = details(0o100644);
+        file.details = 1;
         let opts = Options {
             fields: vec![Field::Mode],
             ..opts
@@ -829,7 +958,9 @@ mod tests {
         write(
             &mut out,
             Path::new(""),
+            None,
             &[file],
+            &store,
             &opts,
             &style,
             &mut FormatCache::default(),
@@ -883,8 +1014,7 @@ mod tests {
         }
         assert_eq!(owners.users.len(), OWNER_SLOTS);
         assert_eq!(owners.groups.len(), OWNER_SLOTS);
-        let mut entry = Entry::new("entry", Kind::File);
-        entry.metadata = Some(Box::new(crate::entry::Details {
+        let store = vec![Details {
             mode: 0,
             uid: u32::MAX,
             gid: 0,
@@ -896,7 +1026,9 @@ mod tests {
             flags: 0,
             modified: 0,
             modified_nsec: 0,
-        }));
+        }];
+        let mut entry = Entry::new("entry", Kind::File);
+        entry.details = 0;
         let opts = Options::default();
         let mut value = String::new();
         for (field, expected) in [
@@ -908,15 +1040,15 @@ mod tests {
             (Field::Inode, "18446744073709551615"),
             (Field::Allocated, "18446744073709551615"),
         ] {
-            field.value(&mut value, &entry, &opts, &mut owners, None);
+            field.value(&mut value, &entry, &store, &opts, &mut owners, None);
             assert_eq!(value, expected);
         }
         // Current user still resolves even after >OWNER_SLOTS prior IDs.
         let uid = unsafe { libc::geteuid() };
         let expected_user = FormatCache::default().name(uid, false).to_owned();
         assert_eq!(owners.name(uid, false), expected_user);
-        entry.metadata = None;
-        Field::User.value(&mut value, &entry, &opts, &mut owners, None);
+        entry.details = crate::entry::NO_DETAILS;
+        Field::User.value(&mut value, &entry, &store, &opts, &mut owners, None);
         assert_eq!(value, "?");
         assert_eq!(owners.users.len(), OWNER_SLOTS);
         assert_eq!(owners.groups.len(), OWNER_SLOTS);
@@ -949,25 +1081,27 @@ mod tests {
 
     #[test]
     fn devices_show_major_minor_numbers_instead_of_size() {
+        let store = vec![Details {
+            mode: 0,
+            uid: 0,
+            gid: 0,
+            len: 999,
+            links: 1,
+            inode: 0,
+            blocks: 0,
+            rdev: libc::makedev(12, 34) as u64,
+            flags: 0,
+            modified: 0,
+            modified_nsec: 0,
+        }];
         for kind in [Kind::BlockDevice, Kind::CharDevice] {
             let mut device = Entry::new("device", kind);
-            device.metadata = Some(Box::new(crate::entry::Details {
-                mode: 0,
-                uid: 0,
-                gid: 0,
-                len: 999,
-                links: 1,
-                inode: 0,
-                blocks: 0,
-                rdev: libc::makedev(12, 34) as u64,
-                flags: 0,
-                modified: 0,
-                modified_nsec: 0,
-            }));
+            device.details = 0;
             let mut value = String::new();
             Field::Size.value(
                 &mut value,
                 &device,
+                &store,
                 &Options::default(),
                 &mut FormatCache::default(),
                 None,
