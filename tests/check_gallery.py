@@ -122,10 +122,16 @@ def check_decoder_memory(root):
     assert source.stat().st_size > 4 * 1024 * 1024
     photos = root / 'noise'; photos.mkdir()
     for i in range(24): (photos / f'noise-{i:02}.jpg').symlink_to(source)
-    few, placed = peak_memory(['--grid', '--preview-limit=8', photos])
-    assert placed == 10  # Five tiles per row: 8 previews, artwork ends row two.
-    many, placed = peak_memory(['--grid', '--preview-limit=24', photos])
-    assert placed == 24
+    def median_memory(flags, expected):
+        samples = []
+        for _ in range(3):
+            rss, placed = peak_memory(flags)
+            assert placed == expected, (placed, expected)
+            samples.append(rss)
+        return sorted(samples)[1]
+
+    few = median_memory(['--grid', '--preview-limit=8', photos], 10)  # Five tiles per row: 8 previews, artwork ends row two.
+    many = median_memory(['--grid', '--preview-limit=24', photos], 24)
     assert many - few < 24 * 1024 * 1024, (few, many)
     return 1
 

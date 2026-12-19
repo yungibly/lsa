@@ -9,6 +9,35 @@ binary hashes. Fixtures and fresh reports stay under the ignored
 `benchmarks/local/`; committed reports are copied explicitly. None of these
 measure terminal rendering time or terminal image memory.
 
+## v0.8.0 — 2026-12-18
+
+[Report](v0.8.0.json). Local x86-64 Linux release builds (Intel Core i7-4790,
+4 cores / 8 threads), two warmups and seven paired/interleaved runs; OS caches
+warm, 122×40 PTY with 8×17-pixel cells drained without a renderer. Thumbnail
+cache off except the `warm_cache_*` cases (which compare warm v3 vs warm v4
+caches). Note: Linux `wait4` `ru_maxrss` inherits the Python harness RSS across
+`fork`, so standalone child RSS is not listed below. Medians:
+
+| Case | v0.7.1 | v0.8.0 | Notes |
+| --- | ---: | ---: | --- |
+| 10,000 plain names, pipe | 11.46 ms | 11.02 ms | identical SHA-256 |
+| 10,000 compact columns (`-C`), PTY | 39.67 ms | 33.43 ms | -15.7% elapsed, identical SHA-256 |
+| 10,000 automatic details, PTY | 59.91 ms | 48.10 ms | -19.7% elapsed, identical SHA-256 |
+| 10,000 explicit `-l`, pipe | 58.73 ms | 48.60 ms | -17.2% elapsed, identical SHA-256 |
+| Recursive `-lR` (50 dirs, 5,050 entries), pipe | 51.89 ms | 24.91 ms | 2.08× faster, identical SHA-256 |
+| 40 generated PNGs, grid | 12.97 ms (35.5 ms CPU) | 8.63 ms (19.4 ms CPU) | -33.5% elapsed, -45.4% CPU |
+| 256 folders, grid | 6.68 ms (324 KB) | 5.67 ms (221 KB) | -15.1% elapsed, -31.6% bytes |
+| 64 JPEGs (2000×1400, no EXIF), grid | 1,319.62 ms (713 KB) | 1,257.31 ms (641 KB) | -4.7% elapsed, -10.1% bytes |
+| 64 JPEGs (2000×1500, EXIF thumb), grid | 1,432.85 ms | 23.36 ms | 61× faster on Linux via IFD1 EXIF |
+| 64 distinct PNGs, warm cache | 33.02 ms (33.2 ms CPU) | 12.54 ms (6.9 ms CPU) | 2.63× faster, 4.8× less CPU |
+| 128 distinct PNGs, warm cache | 99.58 ms (123.6 ms CPU) | 25.39 ms (13.2 ms CPU) | 3.92× faster, 9.4× less CPU |
+
+These are application costs on a warm local Linux filesystem, not macOS numbers
+or terminal rendering times. macOS shares the listing/metadata/hyperlinks,
+`zlib-rs`, direct premultiplied compositing, and cache v4 changes, and adds
+`getattrlist`/`getattrlistat` extended-security probes and cached ImageIO
+CoreFoundation/ColorSpace objects.
+
 ## v0.6.0 — 2026-11-06
 
 [Report](drop-in.json), [harness](drop_in.py). Local arm64 macOS release builds,

@@ -4,36 +4,35 @@ Recheck Git state before relying on this snapshot. Keep this file short: current
 state and next step. History belongs in the [changelog](CHANGELOG.md), decisions
 in [docs/decisions.md](docs/decisions.md).
 
-## 2026-11-18 — v0.7.1 Rex graphics detection
+## 2026-12-18 — v0.8.0 performance, correctness, and v4 cache
 
-The user found that `--grid` showed no grid in Rex. `--diagnose` reported
-`terminal=rex`, `kitty=false`, `reason=unknown terminal`: graphics detection was
-an allow-list of Ghostty/Kitty names. The v0.6.0 ls-parity changes were not the
-cause, and terminal detection is unchanged since v0.5.0. With `--protocol=kitty`,
-the user reported that rendering and scrollback worked in Rex 0.1.0 (preview,
-macOS), and asked for the simple fix and a release. The user agreed not to add
-capability queries, because of latency and the no-input-handling rule.
+Implemented the cross-platform performance, correctness, and ergonomics improvements
+across three merged PRs (`#9` correctness/CLI, `#10` listings/metadata/rendering,
+`#11` previews/EXIF/zlib-rs/v4 cache) and prepared `v0.8.0` on `release/v0.8.0`.
 
-`TERM_PROGRAM=rex` / `TERM=xterm-rex` now enable Kitty graphics. Nested
-tmux/screen/zellij, SSH and `TERM=dumb` still use text. Help, README, usage,
-decisions and compatibility are updated. A `tests/cli.rs` case no longer
-inherits the shell's `LS_COLORS`/`NO_COLOR`.
+Key changes:
+- Fixed dangling image symlink metadata placeholders, `1024.0K` size rounding,
+  `LS_COLORS` `cd` (`CharDevice`), and the 64-entry owner-cache cutoff (now a
+  128-slot direct-mapped `FormatCache` shared across `-lR`). Resolved `-e` ACL
+  principals to user/group names (numeric/UUID with `-n` or unmapped). Added
+  space-separated `--fields`/`--time`/`--sort`/`--protocol` values and fixed
+  the `check_layout.py` umask-002 false failure.
+- Packed `Entry` to 32 bytes with contiguous `Vec<Details>`, added
+  `dirfd`/`fstatat`/`readlinkat`, `extended::Probe` (stack `listxattr` on Linux,
+  `getattrlistat` fast path on macOS, `ENOTSUP` short-circuiting), pre-encoded
+  directory OSC 8 URI prefix, O(1) `filetype::classify`, ASCII fast paths,
+  column planner cleanup, and 64 KiB `BufWriter`.
+- Replaced duplicate `miniz_oxide` with `flate2`/`zlib-rs` level 3, added direct
+  premultiplied compositing + scanline box downscaling, cached macOS ImageIO
+  process handles, added bounded pure-Rust JPEG EXIF thumbnail extraction for
+  Linux/Rust fallback, optimized `pool` + `grid` flushing, and upgraded the
+  opt-in thumbnail cache to v4 (`lsa-thumbnails-v4`, 256 slots, compressed Kitty
+  payloads).
 
-Local validation (x86-64 Linux, inside Rex): formatting/Clippy, 109 Rust tests,
-30 PTY checks (9 new Rex cases), cache/thumbnail/gallery/recursive checks and
-release-tool tests pass. `check_layout.py` (115) passes with umask 022 but has a
-pre-existing umask-002 false failure; see [compatibility](docs/compatibility.md).
+Local validation (x86-64 Linux): formatting, Clippy (`-D warnings`), 115 Rust
+tests, 279 headless PTY/CLI scenarios, release-tool tests, tag validation, and
+paired benchmarks (`benchmarks/v0.8.0.json`) pass. Real-terminal rendering of
+v0.8.0 in Ghostty and Rex remains pending user verification.
 
-[PR #6](https://github.com/yungibly/lsa/pull/6) merged after all five CI jobs
-passed. [v0.7.1](https://github.com/yungibly/lsa/releases/tag/v0.7.1) tags merge
-commit `7215b06`, whose tree matches the tested PR head. All eleven
-[release jobs](https://github.com/yungibly/lsa/actions/runs/44437842850) passed
-on the first attempt, including Homebrew installs and the tap update. The tap
-formula's hashes match `SHA256SUMS`. The public x86-64 Linux archive enabled
-graphics automatically in the agent's own Linux Rex session (bytes only).
-
-After upgrading, the user confirmed that `lsa img-test` and `lsa --grid`
-preview in Rex without `--protocol=kitty`, and that both the default Nerd Font
-icons and `--icon-style=portable` symbols render. This closes the Rex follow-ups.
-
-**Next:** see the roadmap's detailed terminal evidence list. No computer use.
+**Next:** merge `release/v0.8.0`, tag `v0.8.0`, verify the release workflow and
+`yungibly/homebrew-tap`, then record hosted results in `docs/compatibility.md`.

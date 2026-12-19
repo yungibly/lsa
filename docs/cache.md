@@ -2,12 +2,12 @@
 
 Opt-in and bounded. Automated tests cover macOS and Linux CI targets. The user
 passed the supplied Ghostty commands at `7050349`; later changes (replacement
-policy, v3 records, parallel workers) have automated coverage.
+policy, v3/v4 records, parallel workers) have automated coverage.
 
 ## Controls and lazy behavior
 
 - `--cache-dir=PATH` (or `--cache-dir PATH`) enables storage in
-  `PATH/lsa-thumbnails-v3/`. No environment variable or default user cache path.
+  `PATH/lsa-thumbnails-v4/`. No environment variable or default user cache path.
 - `--no-cache` wins regardless of option order and disables reads and writes.
 - `--clear-cache --cache-dir=PATH` clears known thumbnail slots and staging, then
   exits. Paths, `--diagnose`, and `--no-cache` cannot accompany clear. It returns
@@ -45,32 +45,39 @@ Sources that change during decoding are not inserted.
 
 Symlinks and hard links to the same source share its key. Retargeting/replacement
 changes identity; changing geometry changes the key. Names, tile cell coordinates,
-terminal image IDs, and placements are never cached. The record holds a complete
-key, four-byte CRC32 checksum over key and pixels, and raw RGBA pixels. Raw pixels
-avoid running another image codec on hits and match the existing Kitty payload.
-The version must change when the record, decoder/limits, orientation, resize, or
-checker transform changes. Both the namespace and record magic are versioned.
+terminal image IDs, and placements are never cached. The record holds an 85-byte
+header — the complete 80-byte key, a one-byte encoding flag (`0` for raw RGBA,
+`1` for zlib-compressed Kitty `o=z` bytes), and a four-byte CRC32 checksum over
+the key, flag, and payload bytes — followed by the ready-to-transmit Kitty
+payload bytes (`{slot:03}.kty`). Storing compressed payloads directly eliminates
+zlib re-compression on every warm hit and cuts on-disk size substantially while
+keeping wire output byte-identical to a cold decode. The version must change
+when the record, decoder/limits, orientation, resize, compression, or checker
+transform changes. Both the namespace and record magic are versioned.
 
-A checksum of the key chooses one of eight groups, each containing eight slots.
-A lookup probes only that group. A hit requires the complete key to
-match; hash collisions cannot return another source's thumbnail. Reads validate
-regular-file type, bounded/exact length, and checksum before returning pixels.
-Truncation, corruption, and old versions become misses and are replaced after a
-successful decode. CRC32 detects accidental corruption, not malicious forgery.
-Identity assumes trustworthy filesystem metadata; there is no source-content hash.
+A checksum of the key chooses one of 32 groups, each containing eight slots
+(256 total slots). A lookup probes only that group. A hit requires the complete
+key to match; hash collisions cannot return another source's thumbnail. Reads
+validate regular-file type, bounded/exact length (exact `width * height * 4`
+for raw records, or `1..=width * height * 4` for compressed records), and
+checksum before returning the payload. Truncation, corruption, and old versions
+become misses and are replaced after a successful decode. CRC32 detects
+accidental corruption, not malicious forgery. Identity assumes trustworthy
+filesystem metadata; there is no source-content hash.
 
 ## Storage and concurrency
 
 The initial direct-mapped cache had avoidable collisions even for small listings.
-It now uses eight candidate slots per key, keeping 64 total slots. Lookup reads at
-most eight bounded headers, with only one candidate file open at a time; matching
-records are length/checksum-validated before use. An invalid earlier candidate
-cannot hide a valid hit later in the group. Insertion checks the same candidates
-under its exclusive lock: replace an existing copy of the key first, otherwise use
-a missing/unreadable/malformed-header slot, otherwise choose a victim in the full
-group. Rechecking prevents concurrent decoders inserting duplicate keys into free
-slots. There is still no directory scan, index, access-time update, or background
-cleaner, and hits do not write anything.
+It uses eight candidate slots per key across 32 groups (256 total slots, up from
+64 in v3). Lookup reads at most eight bounded headers, with only one candidate
+file open at a time; matching records are length/checksum-validated before use.
+An invalid earlier candidate cannot hide a valid hit later in the group.
+Insertion checks the same candidates under its exclusive lock: replace an
+existing copy of the key first, otherwise use a missing/unreadable/malformed-header
+slot, otherwise choose a victim in the full group. Rechecking prevents
+concurrent decoders inserting duplicate keys into free slots. There is still no
+directory scan, index, access-time update, or background cleaner, and hits do
+not write anything.
 
 Full groups choose a victim using a per-invocation randomly seeded standard-library
 hash of the complete key. This avoids the systematic eviction cycles seen in FIFO
@@ -79,22 +86,25 @@ random state, or hit-time write is needed. The seed is created only when optiona
 storage opens. Random replacement can vary individual hit rates and latency; it
 does not promise a particular hit rate or outperform every policy in every workload.
 Old source/geometry versions can occupy slots until replaced or cleared, and even
-64 total slots do not guarantee 64 simultaneously useful hits.
+256 total slots do not guarantee 256 simultaneously useful hits.
 
-The namespace is v3 because macOS now decodes JPEG and the system formats with
-ImageIO, whose pixels differ from the Rust decoders. The record magic also names
-the platform (`LSATHM3M` on macOS, `LSATHM03` elsewhere), so a cache directory
-shared between machines never serves another decoder's pixels. The key shape and
-64-slot policy are unchanged. Older v1/v2 storage is left alone; there is no
+The namespace is v4 because records now store compressed Kitty payloads (`o=z`
+or raw fallback) directly alongside a 1-byte encoding flag, and slot capacity
+expanded to 256. The record magic also names the platform (`LSATHM4M` on macOS,
+`LSATHM04` elsewhere), so a cache directory shared between machines never serves
+another decoder's output. Older v1/v2/v3 storage is left alone; there is no
 migration scan. `--clear-cache` affects the current namespace only; old
 namespaces may be removed by hand when no older lsa uses them. The storage bound
 below is per namespace.
 
-At most 64 records plus one staging file contain lsa-written data. Each is at most
-307,284 bytes (84-byte header plus 320×240×4 pixels), for **19,973,460 bytes** total,
-about 19.05 MiB. One persistent empty lock file is additional. This is a bound on
-file contents in the current namespace, not filesystem block/metadata overhead,
-externally supplied files, or the sum of independently selected cache directories.
+At most 256 records plus one staging file contain lsa-written data. Each is at
+most 307,285 bytes (85-byte header plus the 320×240×4 uncompressed payload
+ceiling), for **78,972,245 bytes** total (~75.31 MiB hard worst-case cap).
+Because typical thumbnails compress well with zlib, a full 256-slot grid cache
+typically occupies around 4–5 MiB. One persistent empty lock file is additional.
+This is a bound on file contents in the current namespace, not filesystem
+block/metadata overhead, externally supplied files, or the sum of independently
+selected cache directories.
 
 All processes share the same permanent lock inode. Nonblocking shared locks cover
 reads; exclusive locks cover insertion and clear. Locks never cover decoding or
@@ -127,11 +137,11 @@ valid hits behind malformed candidates, and reuse of the prior slot namespace.
 lazy paths, exact output equivalence, budgets across operands, concurrent fresh
 processes, source replacement with FIFO/oversized files, and graceful fallback.
 
-[The measurements](../benchmarks/README.md) compare independent working sets of
-4/16/32/48/64/96 sources and fixed/alternating geometry, preserving identical output.
-Eight candidates improve the 32-source repeated case from 56.25% hits / 216.42 ms
-to 100% / 15.97 ms in this fixture. A 96-source alternating-size case has little
-benefit: 192 distinct thumbnail keys exceed the 64-record cap. Keep the cache
-opt-in with its current storage bound; larger cache sizes or default locations
-need a concrete daily-use requirement. Current output is always inline; budgets are
-shared across the invocation, including warm hits.
+[The measurements](../benchmarks/README.md) compare v0.8.0 against v0.7.1: storing
+compressed Kitty payloads directly and expanding to 256 slots improved warm
+64-image grids from 33.02 ms to 12.54 ms (2.63× faster, 4.83× less CPU) and warm
+128-image grids from 99.58 ms to 25.39 ms (3.92× faster, 9.37× less CPU) while
+emitting identical decoded pixels. Keep the cache opt-in with its bounded
+per-namespace storage cap; default cache locations need a concrete daily-use
+requirement. Current output is always inline; budgets are shared across the
+invocation, including warm hits.
