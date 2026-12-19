@@ -32,6 +32,13 @@ Linux (PRs #9, #10, #11):
   smarter grid flushing, and thumbnail cache v4 (`lsa-thumbnails-v4`, 256
   compressed-payload slots).
 
+Released as [v0.8.0](https://github.com/yungibly/lsa/releases/tag/v0.8.0)
+(PR #12, tag `a3e0bc3`), with all four platform archives published and
+`yungibly/homebrew-tap` updated. Formatting, Clippy, 115 local Rust tests, 279
+headless PTY/CLI scenarios, four-platform CI, all eleven release/Homebrew jobs,
+and public x86-64 Linux archive checks pass. Real-terminal visual verification
+of v0.8.0 remains pending user testing.
+
 v0.7.1 recognizes Rex (`TERM_PROGRAM=rex` or `TERM=xterm-rex`) as a Kitty
 graphics terminal. In Rex, `--grid` had been ignored as an "unknown terminal".
 The user verified rendering and scrollback in Rex 0.1.0 (preview) on macOS with

@@ -44,6 +44,37 @@ Run on x86-64 Linux (Intel Core i7-4790) across merged PRs #9, #10, #11 and the
   `scripts/package.py` pass locally. Real-terminal rendering verification of
   v0.8.0 in Ghostty and Rex remains pending user testing.
 
+### v0.8.0 hosted results (2026-12-18)
+
+- [PR #9](https://github.com/yungibly/lsa/pull/9) (`0ea623d`),
+  [PR #10](https://github.com/yungibly/lsa/pull/10) (`a4ea7db`),
+  [PR #11](https://github.com/yungibly/lsa/pull/11) (`6096ebc`), and
+  [PR #12](https://github.com/yungibly/lsa/pull/12) (`a3e0bc3`) each merged
+  after all five CI jobs passed, covering native ARM64/x86-64 macOS and musl
+  Linux plus Rust 1.88 ([PR #12 CI run](https://github.com/yungibly/lsa/actions/runs/50438414556)).
+- The [v0.8.0](https://github.com/yungibly/lsa/releases/tag/v0.8.0) tag points
+  to merge commit `a3e0bc3`, whose tree matches the checked PR #12 head
+  `eca9c7f`. All eleven
+  [release jobs](https://github.com/yungibly/lsa/actions/runs/50439003866)
+  passed on the first attempt: four platform archives with individual checksums
+  and `SHA256SUMS`, Homebrew installs on Apple Silicon, Intel Mac and Linux,
+  and the automatic `yungibly/homebrew-tap` update.
+- The tap formula (`Formula/lsa.rb`) reports `0.8.0`, and all four archive
+  SHA-256 hashes match `SHA256SUMS`:
+  - Apple Silicon (`aarch64-apple-darwin`):
+    `f65a642a81b4d945cb43dec8e6dc3a62a3ffe6bc88aeacec2135548dedf684ab`
+  - Intel Mac (`x86_64-apple-darwin`):
+    `6191c8fae3b680cee99782ed729b8dd664d0c134ceefaf1b3644742ef9dbea70`
+  - ARM64 Linux (`aarch64-unknown-linux-musl`):
+    `fbcf77b65243ed7b5867850313d7cf3b5b4a79fee59f630bcf7568f688b4c96d`
+  - x86-64 Linux (`x86_64-unknown-linux-musl`):
+    `ea67274045eb8647bd852c795be826e3ce34d310dd5a0392ebff5522a0236729`
+- The public x86-64 Linux archive passed `sha256sum -c SHA256SUMS`, `--version`
+  (`lsa 0.8.0`), `--diagnose --cache-dir` (`lsa-thumbnails-v4`, 256 slots,
+  78,972,245-byte cap, `kitty=true` under `TERM=xterm-rex`), space-separated
+  `--fields size`, and plain pipe smoke checks. Real-terminal rendering of
+  v0.8.0 remains pending user verification.
+
 ### Rex graphics (2026-11-18, v0.7.1)
 
 In Rex, `lsa --grid` printed a notice and fell back to the long text view.
