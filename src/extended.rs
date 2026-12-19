@@ -62,15 +62,21 @@ impl Probe {
         }
     }
 
-    fn prepare_path(&mut self, name: &OsStr) -> Option<&CStr> {
+    fn fill_path(&mut self, name: &OsStr) -> bool {
         let bytes = name.as_bytes();
         if bytes.contains(&0) {
-            return None;
+            return false;
         }
         self.path_buf.truncate(self.base_len);
         self.path_buf.extend_from_slice(bytes);
         self.path_buf.push(0);
-        CStr::from_bytes_with_nul(&self.path_buf).ok()
+        true
+    }
+
+    fn prepare_path(&mut self, name: &OsStr) -> Option<&CStr> {
+        self.fill_path(name)
+            .then(|| CStr::from_bytes_with_nul(&self.path_buf).ok())
+            .flatten()
     }
 
     /// A compact marker; a failed optional probe never conceals the entry or its
@@ -140,10 +146,13 @@ impl Probe {
         #[cfg(target_os = "macos")]
         {
             let mut no_xattrs = self.xattr_unsupported;
-            let Some(path) = self.prepare_path(name) else {
+            if !self.fill_path(name) {
                 return Mark::default();
-            };
+            }
             if !self.xattr_unsupported {
+                let Some(path) = CStr::from_bytes_with_nul(&self.path_buf).ok() else {
+                    return Mark::default();
+                };
                 match list_attributes(path, link, &mut []) {
                     Ok(n) if n > 0 => {
                         return Mark {
