@@ -31,8 +31,18 @@ Key changes:
 
 Local validation (x86-64 Linux): formatting, Clippy (`-D warnings`), 115 Rust
 tests, 279 headless PTY/CLI scenarios, release-tool tests, tag validation, and
-paired benchmarks (`benchmarks/v0.8.0.json`) pass. Real-terminal rendering of
-v0.8.0 in Ghostty and Rex remains pending user verification.
+paired benchmarks (`benchmarks/v0.8.0.json`) pass.
 
-**Next:** merge `release/v0.8.0`, tag `v0.8.0`, verify the release workflow and
-`yungibly/homebrew-tap`, then record hosted results in `docs/compatibility.md`.
+[PR #12](https://github.com/yungibly/lsa/pull/12) merged after
+[all five CI jobs](https://github.com/yungibly/lsa/actions/runs/50438414556)
+passed. [v0.8.0](https://github.com/yungibly/lsa/releases/tag/v0.8.0) tags merge
+commit `a3e0bc3` (matching checked PR head `eca9c7f`). All eleven
+[release jobs](https://github.com/yungibly/lsa/actions/runs/50439003866) passed
+on the first attempt, including Homebrew installs on Apple Silicon, Intel Mac
+and Linux and the automatic `yungibly/homebrew-tap` update. All four formula
+hashes match `SHA256SUMS`, and the downloaded x86-64 Linux archive passed
+checksum, version, `--diagnose` v4 cache, `--fields`, and pipe smoke checks.
+Real-terminal rendering of v0.8.0 in Ghostty and Rex remains pending user
+verification.
+
+**Next:** see the roadmap's detailed terminal evidence list. No computer use.
