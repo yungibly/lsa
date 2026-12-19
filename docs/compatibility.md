@@ -18,6 +18,32 @@ terminal or library is not lsa validation; record real terminal evidence here.
 | SSH | Links off by default | Text by default since v0.5.0 | Forced graphics and remote file URIs unverified |
 | Other terminals | Unverified | Text | Unknown terminals never get graphics automatically |
 
+### v0.8.0 local verification (2026-12-18)
+
+Run on x86-64 Linux (Intel Core i7-4790) across merged PRs #9, #10, #11 and the
+`release/v0.8.0` branch:
+
+- Formatting, Clippy with warnings denied, and 115 Rust tests pass, covering
+  dangling image symlink layouts, `size()` rounding, `BlockDevice`/`CharDevice`
+  `LS_COLORS`, bounded 128-slot `FormatCache` across `-lR`, POSIX ACL name
+  resolution (`-e` vs `-en`), space-separated option arguments, compact 32-byte
+  `Entry` layout, `extended::Probe` stack `listxattr` / `ENOTSUP` paths,
+  direct premultiplied compositing, scanline downscaling, EXIF IFD1 thumbnail
+  extraction, and v4 compressed cache records (`LSATHM04`/`LSATHM4M`).
+- All 279 headless PTY/CLI scenarios (`pty`, `layout`, `cache`, `thumbnails`,
+  `gallery`, `recursive`) pass, including umask-002 safe layout checks and the
+  dangling-image-links regression case. `check_decoder_memory` in
+  `tests/check_gallery.py` now takes the median of three runs while keeping the
+  24 MiB threshold unchanged to avoid single-sample ARM64 macOS VM jitter.
+- Paired 7-run benchmarks against `v0.7.1` show byte-identical SHA-256 text
+  output across all five text workloads (15.7%–19.7% faster on 10,000-entry TTY
+  and long listings; 2.08× faster on 5,050-entry `-lR`), 33.5% faster on
+  40-PNG grids, 61.3× faster on 64 EXIF 4K JPEGs, and 2.63×–3.92× faster on
+  warm 64/128-entry grids; see [benchmarks](../benchmarks/README.md).
+- Release-tool tests, `scripts/release.py validate --tag v0.8.0`, and
+  `scripts/package.py` pass locally. Real-terminal rendering verification of
+  v0.8.0 in Ghostty and Rex remains pending user testing.
+
 ### Rex graphics (2026-11-18, v0.7.1)
 
 In Rex, `lsa --grid` printed a notice and fell back to the long text view.

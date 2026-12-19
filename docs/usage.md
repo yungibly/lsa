@@ -8,7 +8,9 @@
   local modification time, or a grid where images dominate. Explicit `-l`
   includes link count and group, extended-metadata indicators, and directory
   allocation totals. Directories show `-` for size; devices show major/minor
-  numbers. `--header`, `--fields=LIST`, `--12-hour` and `--bytes` adjust details.
+  numbers. `--header`, `--fields=LIST` (or `--fields LIST`), `--12-hour` and
+  `--bytes` adjust details. `--time`, `--sort` and `--protocol` likewise accept
+  either `=` or space-separated values.
 - `-C`/`-x` give columns filled down/across, including in pipes; `-1` gives
   lines, `-m` comma-separated names. The last format option wins. Use
   `-w N` or `--width=N` to choose width (1–65,535; pipes default to 80).
@@ -63,7 +65,7 @@ marks ACLs (on macOS an attribute marker takes precedence). Optional details:
 | Option | Information |
 | --- | --- |
 | `-@`, `--xattrs` | Extended attribute names and sizes, never their contents |
-| `-e`, `--acl` | macOS allow/deny entries with UUID principals and inheritance; Linux POSIX access/default ACLs with numeric IDs |
+| `-e`, `--acl` | macOS allow/deny entries with resolved user/group names (or UUIDs with `-n` / when unmapped) and inheritance; Linux POSIX access/default ACLs with resolved user/group names (or numeric IDs with `-n` / when unmapped) |
 | `-O`, `--flags` | macOS file flags such as `uchg`, `hidden` and `compressed`; `-` where unsupported |
 | `-Z`, `--context` | Linux SELinux context; `-` where absent or unsupported |
 
@@ -99,9 +101,10 @@ entry, and a failed preview never hides a name.
   `--preview-limit=0..4096` sets attempts across all paths (default 256).
 - Tall galleries print into scrollback. Once a budget is spent, remaining names
   continue as compact text.
-- An opt-in thumbnail cache (`--cache-dir=PATH`) is bounded to 64 records and
-  about 19 MiB; see [cache design](cache.md). `--diagnose PATH` explains the
-  chosen layout, limits and decoders without decoding anything.
+- An opt-in thumbnail cache (`--cache-dir=PATH`) is bounded to 256 compressed
+  records (typically a few MiB; hard worst-case cap under 76 MiB); see
+  [cache design](cache.md). `--diagnose PATH` explains the chosen layout,
+  limits and decoders without decoding anything.
 
 | Resource | Bound |
 | --- | --- |
@@ -109,10 +112,10 @@ entry, and a failed preview never hides a name.
 | Image commands | 128 MiB (counted uncompressed) and 4,096 placements per invocation |
 | Decoding | Up to four sources at once, at most eight results ahead of output |
 | Source file | 32 MiB for the Rust decoders; 256 MiB for macOS ImageIO, which reads only what it needs |
-| Decoded image | 16 million pixels at full size, 64 MiB decoder allocations. JPEG, HEIF and AVIF decode at reduced resolution on macOS, up to 64× larger; bigger TIFF/PSD/JPEG XL/RAW use embedded previews |
+| Decoded image | 16 million pixels at full size, 64 MiB decoder allocations. On macOS, JPEG, HEIF and AVIF decode at reduced resolution up to 64× larger and bigger TIFF/PSD/JPEG XL/RAW use embedded previews; on Linux (and Rust fallback), camera JPEGs with a matching-aspect EXIF thumbnail decode it directly, including above 16 MP |
 | SVG | 256 KiB, 4,096 XML nodes, 32 levels; no text, external or embedded images, filters, masks, patterns, markers or `use` |
 | Thumbnail | Grid at most 320×240 pixels; long view at most 96×64 |
-| Cache | Opt-in; 64 records, under 20 MiB of file contents |
+| Cache | Opt-in; 256 compressed records, under 76 MiB hard cap (~4–5 MiB typical) |
 
 Exit codes: 0 success (including closed pipes), 1 listing, output or cache-clear
 error, 2 invalid options.

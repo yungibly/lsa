@@ -4,6 +4,58 @@ User-facing changes per release. The release workflow publishes each version's
 section as its GitHub release notes. Measurements and their conditions are in
 [benchmarks/README.md](benchmarks/README.md).
 
+## v0.8.0 — 2026-12-18
+
+**Faster listings, faster previews, cache v4, readable ACLs and correctness fixes.**
+
+Listings and metadata
+
+- Contiguous metadata storage (`Entry` packed to 32 bytes), `dirfd`-based
+  `fstatat`/`readlinkat` lookups, pre-encoded directory OSC 8 hyperlink
+  prefixes, O(1) extension classification, a printable-ASCII display/width fast
+  path, leaner `LS_COLORS` parsing, and shared `FormatCache` across `-lR`.
+- Faster explicit `-l` extended-attribute probing: reusable path buffers,
+  stack-buffered `listxattr` on Linux (cutting SELinux hosts from 3 syscalls
+  per entry to 1), and `getattrlist`/`getattrlistat` extended-security checks
+  on macOS before constructing an `acl_t`.
+- Readable ACL principals for `-e`: resolves Linux POSIX UID/GID entries and
+  macOS Darwin UUID principals via `mbr_uuid_to_id` unless `-n` is set, falling
+  back cleanly to numeric IDs / UUIDs when unresolvable.
+- Removed the 64-entry hard owner-cache cutoff that silently degraded user/group
+  #65+ to numeric IDs; replaced with a bounded 128-slot direct-mapped cache.
+
+Previews and caching
+
+- Replaced duplicate `miniz_oxide 0.9.1` with `flate2` backed by SIMD
+  `zlib-rs` (level 3) for Kitty `o=z` payloads: faster compression and smaller
+  payloads on photos (-10%) and built-in artwork (-32%).
+- Direct premultiplied-alpha compositing for SVGs (`tiny-skia`) and macOS
+  ImageIO (`CGBitmapContext`), an opaque RGB canvas fast path, sequential
+  scanline box downscaling for Rust decoders, and cached process-lifetime
+  CoreFoundation/ColorSpace objects in ImageIO.
+- Bounded JPEG EXIF (IFD1) embedded thumbnail extraction on Linux / Rust
+  fallback: previews camera JPEGs up to ~60× faster and allows >16 MP camera
+  JPEGs with matching-aspect embedded thumbnails to preview instead of failing.
+- Thumbnail cache v4 (`lsa-thumbnails-v4`, 256 slots, `{slot:03}.kty`): stores
+  ready-to-send compressed Kitty payloads so warm hits skip re-compression and
+  65–256-image directories stay warm.
+- Worker pool caches `available_parallelism()`, runs single-image listings
+  inline, installs its panic hook lazily, and flushes grid output only before
+  blocking on a worker or after a completed row.
+
+Fixes and CLI polish
+
+- Fixed a bug where directories dominated by dangling image symlinks flipped
+  from grid to long view after symlink checks and rendered `? ? ? ?`
+  placeholders instead of real metadata.
+- Fixed human-readable `size()` rounding `1023.95..1024.0` to `1024.0K` instead
+  of `1.0M`.
+- Split block and character devices so `LS_COLORS` `cd` applies to character
+  devices.
+- `--fields`, `--time`, `--sort` and `--protocol` now accept space-separated
+  values as well as `=VALUE`; standalone `--thumbnail-size` notices are now
+  consistent when images are disabled.
+
 ## v0.7.1 — 2026-11-18
 
 **Automatic image previews in Rex.**
