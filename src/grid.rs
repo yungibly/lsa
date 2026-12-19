@@ -121,13 +121,15 @@ pub fn write(
                     for _ in 0..=image_rows {
                         out.write_all(b"\r\n")?;
                     }
-                    out.flush()?;
                     for (column, entry) in row.iter().enumerate() {
                         // Stay below the row while waiting for a decode, so
                         // interrupting a slow input leaves the cursor clear of images
-                        // already emitted.
+                        // already emitted. Only flush before blocking on a worker.
                         let decoded;
                         let image = if attempts[row_index * columns + column] {
+                            if !results.is_ready() {
+                                out.flush()?;
+                            }
                             match results.next() {
                                 Some(Ok(payload)) => {
                                     decoded = payload;
@@ -142,7 +144,6 @@ pub fn write(
                         write!(out, "\x1b[{}A\x1b[{}G", image_rows + 1, left)?;
                         image.write(out, image_cols, image_rows)?;
                         write!(out, "\r\x1b[{}B", image_rows + 1)?;
-                        out.flush()?;
                     }
                     out.write_all(b"\x1b[1A")?;
                     let labels: Vec<_> =

@@ -1,6 +1,6 @@
 //! Bounded, self-contained vector artwork. No font discovery, resource loading,
 //! embedded raster decoding, or rendering at the document's native dimensions.
-use image::{Rgba, RgbaImage};
+use image::RgbaImage;
 use resvg::{tiny_skia, usvg};
 use std::io;
 
@@ -61,19 +61,21 @@ pub fn decode(
         tiny_skia::Transform::from_scale(scale, scale),
         &mut pixmap.as_mut(),
     );
-    // tiny-skia returns premultiplied alpha; the shared checkerboard compositor
-    // expects straight alpha. Convert only this thumbnail-sized buffer.
-    let mut thumb = RgbaImage::new(w, h);
-    for (pixel, color) in thumb.pixels_mut().zip(pixmap.pixels()) {
-        let color = color.demultiply();
-        *pixel = Rgba([color.red(), color.green(), color.blue(), color.alpha()]);
-    }
-    Ok(crate::preview::canvas(&thumb, width, height))
+    // tiny-skia renders premultiplied RGBA8888; composite directly onto the
+    // checkerboard without an intermediate demultiply/remultiply pass.
+    Ok(crate::preview::canvas_premultiplied(
+        w,
+        h,
+        pixmap.data(),
+        width,
+        height,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::Rgba;
     fn svg(body: &str) -> String {
         format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 20">{body}</svg>"#)
     }

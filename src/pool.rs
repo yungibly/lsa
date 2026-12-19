@@ -3,22 +3,34 @@
 //! order. Output therefore matches sequential work exactly, while memory stays
 //! bounded by the few jobs in flight. A job that panics yields `None`.
 use std::{
+    cell::Cell,
     panic::{self, AssertUnwindSafe},
-    sync::{Condvar, Mutex, MutexGuard, Once, PoisonError},
+    sync::{Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError},
     thread,
 };
 
-/// Worker thread name; the process panic hook keeps these threads quiet.
+/// Worker thread name; panics inside decoder jobs stay quiet via thread-local guard.
 const THREAD_NAME: &str = "lsa-preview";
+
+thread_local! {
+    static IN_JOB: Cell<bool> = const { Cell::new(false) };
+}
+
+struct JobGuard;
+impl Drop for JobGuard {
+    fn drop(&mut self) {
+        IN_JOB.with(|flag| flag.set(false));
+    }
+}
 
 fn install_panic_hook() {
     static HOOK: Once = Once::new();
     HOOK.call_once(|| {
-        // A decoder panic on a preview worker becomes error artwork, like any
-        // failed preview; keep it quiet. Other panics still report normally.
+        // A decoder panic becomes error artwork, like any failed preview; keep
+        // it quiet on both worker threads and inline single-job runs.
         let report = panic::take_hook();
         panic::set_hook(Box::new(move |info| {
-            if thread::current().name() != Some(THREAD_NAME) {
+            if !IN_JOB.with(Cell::get) {
                 report(info);
             }
         }));
@@ -45,6 +57,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 fn run<J, T>(work: &(impl Fn(&J) -> T + Sync), job: &J) -> Option<T> {
+    IN_JOB.with(|flag| flag.set(true));
+    let _guard = JobGuard;
     panic::catch_unwind(AssertUnwindSafe(|| work(job))).ok()
 }
 
@@ -75,7 +89,7 @@ impl<J, T, W: Fn(&J) -> T + Sync> Results<'_, J, T, W> {
         loop {
             if let Some(result) = state.results[index].take() {
                 state.consumed = index + 1;
-                self.shared.room.notify_all();
+                self.shared.room.notify_one();
                 return result;
             }
             state = self
@@ -118,7 +132,7 @@ fn worker<J, T>(shared: &Shared<T>, jobs: &[J], work: &(impl Fn(&J) -> T + Sync)
         };
         let result = run(work, &jobs[index]);
         lock(&shared.state).results[index] = Some(result);
-        shared.ready.notify_all();
+        shared.ready.notify_one();
     }
 }
 
@@ -141,10 +155,15 @@ pub fn ordered<J: Sync, T: Send, W: Fn(&J) -> T + Sync, R>(
         room: Condvar::new(),
         window: 2 * workers.max(1),
     };
-    let count = workers.min(jobs.len());
-    if count > 0 {
+    if !jobs.is_empty() {
         install_panic_hook();
     }
+    // Single-job listings avoid spawning an 8 MiB worker thread.
+    let count = if jobs.len() <= 1 {
+        0
+    } else {
+        workers.min(jobs.len())
+    };
     thread::scope(|scope| {
         let _stop = Stop(&shared);
         let mut started = 0;
@@ -170,11 +189,14 @@ pub fn ordered<J: Sync, T: Send, W: Fn(&J) -> T + Sync, R>(
 }
 
 /// Workers for preview decoding: bounded so memory stays a small multiple of
-/// one decode, even on machines with many cores.
+/// one decode, even on machines with many cores. Cached once per process.
 pub fn workers() -> usize {
-    thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(4)
+    static WORKERS: OnceLock<usize> = OnceLock::new();
+    *WORKERS.get_or_init(|| {
+        thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(4)
+    })
 }
 
 #[cfg(test)]

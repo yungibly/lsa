@@ -186,10 +186,10 @@ version = "0.7.1"
 dependencies = [
  "base64",
  "crc32fast",
+ "flate2",
  "gif",
  "image",
  "libc",
- "miniz_oxide 0.9.1",
  "resvg",
  "roxmltree",
  "unicode-segmentation",

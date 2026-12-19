@@ -62,7 +62,6 @@ struct Api {
     source_create_thumbnail_at_index: unsafe extern "C" fn(Ref, usize, Ref) -> Ref,
     image_get_width: unsafe extern "C" fn(Ref) -> usize,
     image_get_height: unsafe extern "C" fn(Ref) -> usize,
-    color_space_create_with_name: unsafe extern "C" fn(Ref) -> Ref,
     bitmap_context_create:
         unsafe extern "C" fn(*mut c_void, usize, usize, usize, usize, Ref, u32) -> Ref,
     context_set_interpolation_quality: unsafe extern "C" fn(Ref, i32),
@@ -71,13 +70,13 @@ struct Api {
     boolean_false: Ref,
     key_callbacks: Ref,
     value_callbacks: Ref,
-    srgb: Ref,
+    srgb_space: Ref,
+    no_cache_options: Ref,
     from_image_always: Ref,
     from_image_if_absent: Ref,
     max_pixel_size: Ref,
     with_transform: Ref,
     cache_immediately: Ref,
-    should_cache: Ref,
     pixel_width: Ref,
     pixel_height: Ref,
     orientation: Ref,
@@ -120,9 +119,45 @@ unsafe fn load() -> Option<Api> {
         let cf = open(c"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")?;
         let cg = open(c"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")?;
         let io = open(c"/System/Library/Frameworks/ImageIO.framework/ImageIO")?;
+        let release: unsafe extern "C" fn(Ref) = function(cf, c"CFRelease")?;
+        let dictionary_create: unsafe extern "C" fn(
+            Ref,
+            *const Ref,
+            *const Ref,
+            isize,
+            Ref,
+            Ref,
+        ) -> Ref = function(cf, c"CFDictionaryCreate")?;
+        let color_space_create_with_name: unsafe extern "C" fn(Ref) -> Ref =
+            function(cg, c"CGColorSpaceCreateWithName")?;
+        let boolean_false = constant(cf, c"kCFBooleanFalse")?;
+        let key_callbacks = address(cf, c"kCFTypeDictionaryKeyCallBacks")?;
+        let value_callbacks = address(cf, c"kCFTypeDictionaryValueCallBacks")?;
+        let srgb = constant(cg, c"kCGColorSpaceSRGB")?;
+        let should_cache = constant(io, c"kCGImageSourceShouldCache")?;
+        // Cache process-lifetime immutable CF objects once instead of creating
+        // and releasing them on every decoded thumbnail.
+        let srgb_space = color_space_create_with_name(srgb);
+        let no_cache_options = dictionary_create(
+            ptr::null(),
+            &raw const should_cache,
+            &raw const boolean_false,
+            1,
+            key_callbacks,
+            value_callbacks,
+        );
+        if srgb_space.is_null() || no_cache_options.is_null() {
+            if !srgb_space.is_null() {
+                release(srgb_space);
+            }
+            if !no_cache_options.is_null() {
+                release(no_cache_options);
+            }
+            return None;
+        }
         Some(Api {
-            release: function(cf, c"CFRelease")?,
-            dictionary_create: function(cf, c"CFDictionaryCreate")?,
+            release,
+            dictionary_create,
             dictionary_get_value: function(cf, c"CFDictionaryGetValue")?,
             number_create: function(cf, c"CFNumberCreate")?,
             number_get_value: function(cf, c"CFNumberGetValue")?,
@@ -138,21 +173,20 @@ unsafe fn load() -> Option<Api> {
             source_create_thumbnail_at_index: function(io, c"CGImageSourceCreateThumbnailAtIndex")?,
             image_get_width: function(cg, c"CGImageGetWidth")?,
             image_get_height: function(cg, c"CGImageGetHeight")?,
-            color_space_create_with_name: function(cg, c"CGColorSpaceCreateWithName")?,
             bitmap_context_create: function(cg, c"CGBitmapContextCreate")?,
             context_set_interpolation_quality: function(cg, c"CGContextSetInterpolationQuality")?,
             context_draw_image: function(cg, c"CGContextDrawImage")?,
             boolean_true: constant(cf, c"kCFBooleanTrue")?,
-            boolean_false: constant(cf, c"kCFBooleanFalse")?,
-            key_callbacks: address(cf, c"kCFTypeDictionaryKeyCallBacks")?,
-            value_callbacks: address(cf, c"kCFTypeDictionaryValueCallBacks")?,
-            srgb: constant(cg, c"kCGColorSpaceSRGB")?,
+            boolean_false,
+            key_callbacks,
+            value_callbacks,
+            srgb_space,
+            no_cache_options,
             from_image_always: constant(io, c"kCGImageSourceCreateThumbnailFromImageAlways")?,
             from_image_if_absent: constant(io, c"kCGImageSourceCreateThumbnailFromImageIfAbsent")?,
             max_pixel_size: constant(io, c"kCGImageSourceThumbnailMaxPixelSize")?,
             with_transform: constant(io, c"kCGImageSourceCreateThumbnailWithTransform")?,
             cache_immediately: constant(io, c"kCGImageSourceShouldCacheImmediately")?,
-            should_cache: constant(io, c"kCGImageSourceShouldCache")?,
             pixel_width: constant(io, c"kCGImagePropertyPixelWidth")?,
             pixel_height: constant(io, c"kCGImagePropertyPixelHeight")?,
             orientation: constant(io, c"kCGImagePropertyOrientation")?,
@@ -294,15 +328,18 @@ unsafe fn number(api: &Api, dictionary: Ref, key: Ref) -> Option<i64> {
     }
 }
 
-unsafe fn dictionary<'a>(api: &'a Api, pairs: &[(Ref, Ref)]) -> Result<Owned<'a>, &'static str> {
-    let keys: Vec<Ref> = pairs.iter().map(|pair| pair.0).collect();
-    let values: Vec<Ref> = pairs.iter().map(|pair| pair.1).collect();
+unsafe fn dictionary<'a, const N: usize>(
+    api: &'a Api,
+    pairs: [(Ref, Ref); N],
+) -> Result<Owned<'a>, &'static str> {
+    let keys = pairs.map(|pair| pair.0);
+    let values = pairs.map(|pair| pair.1);
     let dictionary = unsafe {
         (api.dictionary_create)(
             ptr::null(),
             keys.as_ptr(),
             values.as_ptr(),
-            pairs.len() as isize,
+            N as isize,
             api.key_callbacks,
             api.value_callbacks,
         )
@@ -353,10 +390,9 @@ pub fn thumbnail(
             return Err("no data provider");
         }
         let provider = Owned(provider, api);
-        let options = dictionary(api, &[(api.should_cache, api.boolean_false)])?;
         let source = Owned::new(
             api,
-            (api.source_create_with_data_provider)(provider.0, options.0),
+            (api.source_create_with_data_provider)(provider.0, api.no_cache_options),
             "no image source",
         )?;
         drop(provider);
@@ -414,7 +450,7 @@ pub fn thumbnail(
             };
             let options = dictionary(
                 api,
-                &[
+                [
                     (api.max_pixel_size, size.0),
                     (api.with_transform, api.boolean_true),
                     (api.cache_immediately, api.boolean_true),
@@ -453,11 +489,6 @@ pub fn thumbnail(
         );
         let (out_w, out_h) = fit((image_w, image_h), width, height);
         let mut pixels = vec![0_u8; out_w as usize * out_h as usize * 4];
-        let space = Owned::new(
-            api,
-            (api.color_space_create_with_name)(api.srgb),
-            "no color space",
-        )?;
         let context = Owned::new(
             api,
             (api.bitmap_context_create)(
@@ -466,7 +497,7 @@ pub fn thumbnail(
                 out_h as usize,
                 8,
                 out_w as usize * 4,
-                space.0,
+                api.srgb_space,
                 PREMULTIPLIED_RGBA,
             ),
             "no bitmap context",
@@ -480,15 +511,8 @@ pub fn thumbnail(
         };
         (api.context_draw_image)(context.0, rect, image.0);
         drop(context);
-        // Bitmap contexts store premultiplied alpha; the canvas expects straight.
-        for pixel in pixels.as_chunks_mut::<4>().0 {
-            let alpha = u32::from(pixel[3]);
-            if alpha != 0 && alpha != 255 {
-                for channel in &mut pixel[..3] {
-                    *channel = ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
-                }
-            }
-        }
+        // Bitmap contexts store premultiplied RGBA8888; preview composites it
+        // directly onto the checker canvas without a demultiply/remultiply pass.
         RgbaImage::from_raw(out_w, out_h, pixels).ok_or("invalid bitmap")
     }
 }

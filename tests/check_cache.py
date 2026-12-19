@@ -12,7 +12,7 @@ import tempfile
 from check_pty import APC, BIN, ROOT, capture, images
 
 STATS = re.compile(rb"lsa: cache: (\d+) hits, (\d+) misses, (\d+) writes, (\d+) errors\n")
-NAMESPACE = "lsa-thumbnails-v3"
+NAMESPACE = "lsa-thumbnails-v4"
 
 
 def run(args, **kwargs):
@@ -96,7 +96,7 @@ def main():
         for _ in range(2):
             data, _, err = run([flag, "--grid", fixture])
             assert data == expected and err == expected_err
-        for path in namespace.glob("*.rgba"):
+        for path in namespace.glob("*.kty"):
             payload = bytearray(path.read_bytes())
             payload[-1] ^= 1
             path.write_bytes(payload)
