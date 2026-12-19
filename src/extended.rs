@@ -463,11 +463,12 @@ mod tests {
         let mut owners = crate::metadata::FormatCache::default();
         let uid = unsafe { libc::geteuid() };
         let expected_user = owners.name(uid, false).to_owned();
+        let unknown_uid = u32::MAX - 12345;
         let mut bytes = 2_u32.to_le_bytes().to_vec();
         for (tag, perms, id) in [
             (1_u16, 7_u16, u32::MAX),
             (2, 4, uid),
-            (2, 4, u32::MAX - 1),
+            (2, 4, unknown_uid),
             (16, 5, u32::MAX),
         ] {
             bytes.extend(tag.to_le_bytes());
@@ -479,8 +480,7 @@ mod tests {
         assert_eq!(
             String::from_utf8(out).unwrap(),
             format!(
-                "  default:user::rwx\n  default:user:{uid}:r--\n  default:user:{}:r--\n  default:mask::r-x\n",
-                u32::MAX - 1
+                "  default:user::rwx\n  default:user:{uid}:r--\n  default:user:{unknown_uid}:r--\n  default:mask::r-x\n"
             )
         );
         let mut named = Vec::new();
@@ -488,8 +488,7 @@ mod tests {
         assert_eq!(
             String::from_utf8(named).unwrap(),
             format!(
-                "  default:user::rwx\n  default:user:{expected_user}:r--\n  default:user:{}:r--\n  default:mask::r-x\n",
-                u32::MAX - 1
+                "  default:user::rwx\n  default:user:{expected_user}:r--\n  default:user:{unknown_uid}:r--\n  default:mask::r-x\n"
             )
         );
     }
