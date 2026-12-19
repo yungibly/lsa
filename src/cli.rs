@@ -278,7 +278,7 @@ impl Options {
                 "{ignored} ignored: {reason}; omit the long/column/line options to use a grid"
             ));
         }
-        if self.grid {
+        if let Some(ignored) = self.grid_request() {
             let reason = if self.no_images {
                 "--no-images disables images"
             } else if self.protocol == Protocol::None {
@@ -288,7 +288,7 @@ impl Options {
             } else {
                 return None;
             };
-            return Some(format!("--grid ignored: {reason}"));
+            return Some(format!("{ignored} ignored: {reason}"));
         }
         None
     }
@@ -306,6 +306,20 @@ impl Options {
     }
     pub fn needs_metadata(&self) -> bool {
         self.long || self.inode || self.blocks || matches!(self.sort, Sort::Time | Sort::Size)
+    }
+}
+
+fn option_value(
+    s: &str,
+    args: &mut impl Iterator<Item = OsString>,
+    missing: &str,
+) -> Result<String, String> {
+    match s.split_once('=') {
+        Some((_, value)) => Ok(value.to_owned()),
+        None => args
+            .next()
+            .and_then(|v| v.into_string().ok())
+            .ok_or_else(|| missing.into()),
     }
 }
 
@@ -404,17 +418,12 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, String
                 opts.cache_dir = Some(s[12..].into());
             }
             _ if s == "--width" || s.starts_with("--width=") => {
-                let value = match s.split_once('=') {
-                    Some((_, value)) => value.to_owned(),
-                    None => args
-                        .next()
-                        .and_then(|v| v.into_string().ok())
-                        .ok_or("--width requires an integer")?,
-                };
+                let value = option_value(s, &mut args, "--width requires an integer")?;
                 opts.width = Some(parse_width(&value)?);
             }
-            _ if s.starts_with("--fields=") => {
-                opts.fields = crate::metadata::parse_fields(&s[9..])?;
+            _ if s == "--fields" || s.starts_with("--fields=") => {
+                let value = option_value(s, &mut args, "--fields requires a field list")?;
+                opts.fields = crate::metadata::parse_fields(&value)?;
                 opts.format('l');
             }
             _ if s.starts_with("--color=") || s.starts_with("--colour=") => {
@@ -422,13 +431,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, String
             }
             _ if s.starts_with("--icons=") => opts.icons = When::parse(&s[8..], "icons")?,
             _ if s == "--icon-style" || s.starts_with("--icon-style=") => {
-                let value = match s.split_once('=') {
-                    Some((_, value)) => value.to_owned(),
-                    None => args
-                        .next()
-                        .and_then(|v| v.into_string().ok())
-                        .ok_or("--icon-style requires nerd or portable")?,
-                };
+                let value = option_value(s, &mut args, "--icon-style requires nerd or portable")?;
                 opts.icon_style = match value.as_str() {
                     "nerd" => IconStyle::Nerd,
                     "portable" => IconStyle::Portable,
@@ -438,16 +441,19 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, String
             _ if s.starts_with("--hyperlink=") => {
                 opts.hyperlink = When::parse(&s[12..], "hyperlink")?;
             }
-            _ if s.starts_with("--time=") => {
-                opts.time = match &s[7..] {
+            _ if s == "--time" || s.starts_with("--time=") => {
+                let value = option_value(s, &mut args, "--time requires mtime, ctime, or atime")?;
+                opts.time = match value.as_str() {
                     "mtime" | "modified" | "modification" => Time::Modified,
                     "ctime" | "changed" | "status" => Time::Changed,
                     "atime" | "accessed" | "access" | "use" => Time::Accessed,
                     _ => return Err("time must be mtime, ctime, or atime".into()),
                 };
             }
-            _ if s.starts_with("--sort=") => {
-                opts.sort = match &s[7..] {
+            _ if s == "--sort" || s.starts_with("--sort=") => {
+                let value =
+                    option_value(s, &mut args, "--sort requires name, size, time, or none")?;
+                opts.sort = match value.as_str() {
                     "name" | "version" => Sort::Name,
                     "size" => Sort::Size,
                     "time" | "modified" => Sort::Time,
@@ -455,8 +461,9 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, String
                     _ => return Err("sort must be name, size, time, or none".into()),
                 };
             }
-            _ if s.starts_with("--protocol=") => {
-                opts.protocol = match &s[11..] {
+            _ if s == "--protocol" || s.starts_with("--protocol=") => {
+                let value = option_value(s, &mut args, "--protocol requires auto, kitty, or none")?;
+                opts.protocol = match value.as_str() {
                     "auto" => Protocol::Auto,
                     "kitty" => Protocol::Kitty,
                     "none" => Protocol::None,
@@ -469,13 +476,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, String
                 || s.starts_with("--thumbnail-size=") =>
             {
                 let option = s.split('=').next().unwrap();
-                let value = match s.split_once('=') {
-                    Some((_, value)) => value.to_owned(),
-                    None => args
-                        .next()
-                        .and_then(|v| v.into_string().ok())
-                        .ok_or_else(|| format!("{option} requires an integer"))?,
-                };
+                let value = option_value(s, &mut args, &format!("{option} requires an integer"))?;
                 let (min, max) = if option == "--preview-limit" {
                     (0, 4096)
                 } else {
@@ -807,12 +808,29 @@ mod tests {
     fn metadata_options() {
         let o = args(&["--fields=size,modified", "--dirs-first", "-hr"]).unwrap();
         assert!(o.long && o.dirs_first && o.human && o.reverse);
+        let o = args(&[
+            "--fields",
+            "mode,size",
+            "--time",
+            "atime",
+            "--sort",
+            "size",
+            "--protocol",
+            "kitty",
+        ])
+        .unwrap();
+        assert!(o.long && o.time == Time::Accessed && o.sort == Sort::Size);
+        assert_eq!(o.protocol, Protocol::Kitty);
         for a in [
+            "--fields",
             "--fields=",
             "--fields=name",
             "--fields=size,size",
             "--fields=size,",
             "--fields=unknown",
+            "--time",
+            "--sort",
+            "--protocol",
         ] {
             assert!(args(&[a]).is_err(), "{a}");
         }
@@ -862,13 +880,21 @@ mod tests {
                 );
             }
         }
-        assert!(
-            args(&["--header", "--thumbnail-size=5"])
-                .unwrap()
-                .layout_notice()
-                .unwrap()
-                .contains("--thumbnail-size ignored:")
-        );
+        for flag in [
+            "--header",
+            "--no-images",
+            "--protocol=none",
+            "--preview-limit=0",
+        ] {
+            assert!(
+                args(&[flag, "--thumbnail-size=5"])
+                    .unwrap()
+                    .layout_notice()
+                    .unwrap()
+                    .contains("--thumbnail-size ignored:"),
+                "{flag}"
+            );
+        }
         assert!(args(&["--header"]).unwrap().layout_notice().is_none());
         assert!(
             args(&["--grid", "--thumbnail-size=5"])

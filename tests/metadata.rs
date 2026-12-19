@@ -157,10 +157,11 @@ fn attributes_are_visible_bounded_and_follow_the_selected_link_policy() {
 fn posix_acl_details_are_available_without_libacl() {
     let f = Fixture::new();
     fs::write(f.0.join("data"), b"content").unwrap();
+    let uid = unsafe { libc::geteuid() };
     let mut bytes = 2_u32.to_le_bytes().to_vec();
     for (tag, permissions, id) in [
         (1_u16, 6_u16, u32::MAX),
-        (2, 4, 12345),
+        (2, 4, uid),
         (4, 4, u32::MAX),
         (16, 4, u32::MAX),
         (32, 0, u32::MAX),
@@ -177,8 +178,23 @@ fn posix_acl_details_are_available_without_libacl() {
         output.split_whitespace().next().unwrap().ends_with('+'),
         "{output}"
     );
-    assert!(output.contains("  user:12345:r--\n"), "{output}");
     assert!(output.contains("  mask::r--\n"), "{output}");
+    let owner = output
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(2)
+        .unwrap();
+    assert!(
+        output.contains(&format!("  user:{owner}:r--\n")),
+        "{output}"
+    );
+    let numeric = f.run(&["-en", "data"]);
+    assert!(
+        numeric.contains(&format!("  user:{uid}:r--\n")),
+        "{numeric}"
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -193,12 +209,13 @@ fn darwin_acls_and_file_flags_are_reported_without_opening_contents() {
         fn acl_set_permset_mask_np(entry: *mut c_void, mask: u64) -> c_int;
         fn acl_set_file(path: *const libc::c_char, kind: c_int, acl: *mut c_void) -> c_int;
         fn acl_free(value: *mut c_void) -> c_int;
+        fn mbr_uid_to_uuid(id: libc::uid_t, uu: *mut u8) -> c_int;
     }
     let f = Fixture::new();
     fs::write(f.0.join("data"), b"content").unwrap();
     symlink("data", f.0.join("link")).unwrap();
     let path = CString::new(f.0.join("data").as_os_str().as_bytes()).unwrap();
-    let mut acl = unsafe { acl_init(1) };
+    let mut acl = unsafe { acl_init(2) };
     assert!(!acl.is_null());
     let mut entry = std::ptr::null_mut();
     let uuid = [0x12_u8; 16];
@@ -206,6 +223,18 @@ fn darwin_acls_and_file_flags_are_reported_without_opening_contents() {
     assert_eq!(unsafe { acl_set_tag_type(entry, 1) }, 0);
     assert_eq!(unsafe { acl_set_qualifier(entry, uuid.as_ptr().cast()) }, 0);
     assert_eq!(unsafe { acl_set_permset_mask_np(entry, 1 << 1) }, 0);
+    let mut user_uuid = [0_u8; 16];
+    let has_user_uuid = unsafe { mbr_uid_to_uuid(libc::geteuid(), user_uuid.as_mut_ptr()) } == 0;
+    if has_user_uuid {
+        let mut user_entry = std::ptr::null_mut();
+        assert_eq!(unsafe { acl_create_entry(&mut acl, &mut user_entry) }, 0);
+        assert_eq!(unsafe { acl_set_tag_type(user_entry, 1) }, 0);
+        assert_eq!(
+            unsafe { acl_set_qualifier(user_entry, user_uuid.as_ptr().cast()) },
+            0
+        );
+        assert_eq!(unsafe { acl_set_permset_mask_np(user_entry, 1 << 1) }, 0);
+    }
     let result = unsafe { acl_set_file(path.as_ptr(), 0x100, acl) };
     let error = std::io::Error::last_os_error();
     unsafe {
@@ -221,6 +250,24 @@ fn darwin_acls_and_file_flags_are_reported_without_opening_contents() {
         output.contains("uuid:12121212-1212-1212-1212-121212121212 allow read"),
         "{output}"
     );
+    if has_user_uuid {
+        let owner = output
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(2)
+            .unwrap();
+        assert!(
+            output.contains(&format!("user:{owner} allow read")),
+            "{output}"
+        );
+        let numeric = f.run(&["-en", "data"]);
+        assert!(
+            !numeric.contains(&format!("user:{owner} allow read")),
+            "{numeric}"
+        );
+    }
     assert!(f.run(&["-eL", "link"]).contains("allow read"));
     assert!(!f.run(&["-eP", "link"]).contains("allow read"));
     assert_eq!(unsafe { libc::chflags(path.as_ptr(), libc::UF_NODUMP) }, 0);

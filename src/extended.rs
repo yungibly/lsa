@@ -124,7 +124,13 @@ pub fn marker(path: &Path, link: bool) -> Option<char> {
     }
 }
 
-pub fn write(out: &mut impl Write, path: &Path, link: bool, opts: &Options) -> io::Result<()> {
+pub fn write(
+    out: &mut impl Write,
+    path: &Path,
+    link: bool,
+    opts: &Options,
+    owners: &mut crate::metadata::FormatCache,
+) -> io::Result<()> {
     if !opts.xattrs && !opts.acl && !opts.context {
         return Ok(());
     }
@@ -135,7 +141,7 @@ pub fn write(out: &mut impl Write, path: &Path, link: bool, opts: &Options) -> i
         write_attributes(out, &path, link)?;
     }
     if opts.acl {
-        write_acl(out, &path, link)?;
+        write_acl(out, &path, link, opts.numeric, owners)?;
     }
     if opts.context {
         write_context(out, &path, link)?;
@@ -218,13 +224,19 @@ fn write_context(out: &mut impl Write, _path: &CStr, _link: bool) -> io::Result<
 }
 
 #[cfg(target_os = "linux")]
-fn write_acl(out: &mut impl Write, path: &CStr, link: bool) -> io::Result<()> {
+fn write_acl(
+    out: &mut impl Write,
+    path: &CStr,
+    link: bool,
+    numeric: bool,
+    owners: &mut crate::metadata::FormatCache,
+) -> io::Result<()> {
     for (name, prefix) in [
         (c"system.posix_acl_access", ""),
         (c"system.posix_acl_default", "default:"),
     ] {
         match read_attribute(path, name, link) {
-            Ok(bytes) => write_posix_acl(out, &bytes, prefix)?,
+            Ok(bytes) => write_posix_acl(out, &bytes, prefix, numeric, owners)?,
             Err(error) if absent(&error) => (),
             Err(_) => writeln!(out, "  {prefix}acl: unavailable")?,
         }
@@ -235,7 +247,13 @@ fn write_acl(out: &mut impl Write, path: &CStr, link: bool) -> io::Result<()> {
 // Linux's public POSIX ACL xattr wire format: little-endian version 2 followed
 // by eight-byte (tag, permissions, id) records. No libacl dependency is needed.
 #[cfg(any(target_os = "linux", test))]
-fn write_posix_acl(out: &mut impl Write, bytes: &[u8], prefix: &str) -> io::Result<()> {
+fn write_posix_acl(
+    out: &mut impl Write,
+    bytes: &[u8],
+    prefix: &str,
+    numeric: bool,
+    owners: &mut crate::metadata::FormatCache,
+) -> io::Result<()> {
     if bytes.len() < 4 || bytes[..4] != 2_u32.to_le_bytes() || !(bytes.len() - 4).is_multiple_of(8)
     {
         return writeln!(out, "  {prefix}acl: unavailable (invalid ACL)");
@@ -246,9 +264,11 @@ fn write_posix_acl(out: &mut impl Write, bytes: &[u8], prefix: &str) -> io::Resu
         let id = u32::from_le_bytes(entry[4..8].try_into().unwrap());
         let label = match tag {
             1 => "user:".into(),
-            2 => format!("user:{id}"),
+            2 if numeric => format!("user:{id}"),
+            2 => format!("user:{}", owners.name(id, false)),
             4 => "group:".into(),
-            8 => format!("group:{id}"),
+            8 if numeric => format!("group:{id}"),
+            8 => format!("group:{}", owners.name(id, true)),
             16 => "mask:".into(),
             32 => "other:".into(),
             _ => format!("tag-{tag}:{id}"),
@@ -268,9 +288,15 @@ fn write_posix_acl(out: &mut impl Write, bytes: &[u8], prefix: &str) -> io::Resu
 }
 
 #[cfg(target_os = "macos")]
-fn write_acl(out: &mut impl Write, path: &CStr, link: bool) -> io::Result<()> {
+fn write_acl(
+    out: &mut impl Write,
+    path: &CStr,
+    link: bool,
+    numeric: bool,
+    owners: &mut crate::metadata::FormatCache,
+) -> io::Result<()> {
     match mac::Acl::get(path, link) {
-        Ok(acl) => acl.write(out),
+        Ok(acl) => acl.write(out, numeric, owners),
         // Darwin reports ENOENT when FILESEC_ACL is absent, even for an
         // existing ordinary file. The listing's stat reports missing files.
         Err(error) if absent(&error) || error.raw_os_error() == Some(libc::ENOENT) => Ok(()),
@@ -295,6 +321,7 @@ mod mac {
         fn acl_get_permset_mask_np(entry: *mut c_void, mask: *mut u64) -> c_int;
         fn acl_get_flagset_np(entry: *mut c_void, flags: *mut *mut c_void) -> c_int;
         fn acl_get_flag_np(flags: *mut c_void, flag: c_int) -> c_int;
+        fn mbr_uuid_to_id(uu: *const u8, uid: *mut libc::uid_t, id_type: *mut c_int) -> c_int;
     }
     pub(super) struct Acl(*mut c_void);
     impl Drop for Acl {
@@ -323,7 +350,12 @@ mod mac {
             let mut entry = std::ptr::null_mut();
             unsafe { acl_get_entry(self.0, 0, &mut entry) == 0 }
         }
-        pub(super) fn write(&self, out: &mut impl Write) -> io::Result<()> {
+        pub(super) fn write(
+            &self,
+            out: &mut impl Write,
+            numeric: bool,
+            owners: &mut crate::metadata::FormatCache,
+        ) -> io::Result<()> {
             for index in 0..128 {
                 let mut entry = std::ptr::null_mut();
                 if unsafe { acl_get_entry(self.0, if index == 0 { 0 } else { -1 }, &mut entry) }
@@ -351,12 +383,23 @@ mod mac {
                     writeln!(out, "  {index}: acl: unavailable")?;
                     continue;
                 }
-                write!(out, "  {index}: uuid:")?;
-                for (i, byte) in uuid.iter().enumerate() {
-                    if [4, 6, 8, 10].contains(&i) {
-                        write!(out, "-")?;
+                let mut id: libc::uid_t = 0;
+                let mut id_type: c_int = 0;
+                if !numeric
+                    && unsafe { mbr_uuid_to_id(uuid.as_ptr(), &mut id, &mut id_type) } == 0
+                    && matches!(id_type, 0 | 1)
+                {
+                    let group = id_type == 1;
+                    let kind = if group { "group" } else { "user" };
+                    write!(out, "  {index}: {kind}:{}", owners.name(id, group))?;
+                } else {
+                    write!(out, "  {index}: uuid:")?;
+                    for (i, byte) in uuid.iter().enumerate() {
+                        if [4, 6, 8, 10].contains(&i) {
+                            write!(out, "-")?;
+                        }
+                        write!(out, "{byte:02x}")?;
                     }
-                    write!(out, "{byte:02x}")?;
                 }
                 write!(
                     out,
@@ -417,30 +460,50 @@ mod tests {
     use super::*;
     #[test]
     fn posix_acls_decode_ids_masks_and_default_entries() {
+        let mut owners = crate::metadata::FormatCache::default();
+        let uid = unsafe { libc::geteuid() };
+        let expected_user = owners.name(uid, false).to_owned();
+        let unknown_uid = u32::MAX - 12345;
         let mut bytes = 2_u32.to_le_bytes().to_vec();
-        for (tag, perms, id) in [(1_u16, 7_u16, u32::MAX), (2, 4, 1234), (16, 5, u32::MAX)] {
+        for (tag, perms, id) in [
+            (1_u16, 7_u16, u32::MAX),
+            (2, 4, uid),
+            (2, 4, unknown_uid),
+            (16, 5, u32::MAX),
+        ] {
             bytes.extend(tag.to_le_bytes());
             bytes.extend(perms.to_le_bytes());
             bytes.extend(id.to_le_bytes());
         }
         let mut out = Vec::new();
-        write_posix_acl(&mut out, &bytes, "default:").unwrap();
+        write_posix_acl(&mut out, &bytes, "default:", true, &mut owners).unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "  default:user::rwx\n  default:user:1234:r--\n  default:mask::r-x\n"
+            format!(
+                "  default:user::rwx\n  default:user:{uid}:r--\n  default:user:{unknown_uid}:r--\n  default:mask::r-x\n"
+            )
+        );
+        let mut named = Vec::new();
+        write_posix_acl(&mut named, &bytes, "default:", false, &mut owners).unwrap();
+        assert_eq!(
+            String::from_utf8(named).unwrap(),
+            format!(
+                "  default:user::rwx\n  default:user:{expected_user}:r--\n  default:user:{unknown_uid}:r--\n  default:mask::r-x\n"
+            )
         );
     }
     #[test]
     fn malformed_and_oversized_acls_are_bounded() {
+        let mut owners = crate::metadata::FormatCache::default();
         for bytes in [vec![], vec![0; 4], vec![2, 0, 0, 0, 1]] {
             let mut out = Vec::new();
-            write_posix_acl(&mut out, &bytes, "").unwrap();
+            write_posix_acl(&mut out, &bytes, "", true, &mut owners).unwrap();
             assert!(String::from_utf8(out).unwrap().contains("invalid ACL"));
         }
         let mut bytes = 2_u32.to_le_bytes().to_vec();
         bytes.resize(4 + 8 * 300, 0);
         let mut out = Vec::new();
-        write_posix_acl(&mut out, &bytes, "").unwrap();
+        write_posix_acl(&mut out, &bytes, "", true, &mut owners).unwrap();
         assert_eq!(out.iter().filter(|&&c| c == b'\n').count(), ENTRY_LIMIT + 1);
     }
 }

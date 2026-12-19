@@ -221,7 +221,7 @@ impl Style {
                     "○"
                 }
             }
-            Kind::Device => {
+            Kind::BlockDevice | Kind::CharDevice => {
                 if nerd {
                     "\u{f0a0}"
                 } else {
@@ -307,7 +307,8 @@ impl Style {
             Kind::Link => ("ln", "36"),
             Kind::Pipe => ("pi", "33"),
             Kind::Socket => ("so", "35"),
-            Kind::Device => ("bd", "33"),
+            Kind::BlockDevice => ("bd", "33"),
+            Kind::CharDevice => ("cd", "33"),
             Kind::Unknown => ("fi", "31"),
             Kind::File if entry.executable && entry.class.category == Category::File => {
                 ("ex", "32")
@@ -607,7 +608,8 @@ mod tests {
                             Kind::Link,
                             Kind::Pipe,
                             Kind::Socket,
-                            Kind::Device,
+                            Kind::BlockDevice,
+                            Kind::CharDevice,
                             Kind::Unknown,
                         ] {
                             for name in names {
@@ -654,11 +656,13 @@ mod tests {
         };
         style
             .colors
-            .read("di=31:*.rs=35:*.rs=38;5;123:ln=\x1b]bad:fi=0");
+            .read("di=31:*.rs=35:*.rs=38;5;123:ln=\x1b]bad:fi=0:bd=34:cd=35");
         assert_eq!(style.code(&entry("src", Kind::Directory)), "31");
         assert_eq!(style.code(&entry("a.rs", Kind::File)), "38;5;123");
         assert_eq!(style.code(&entry("a", Kind::Link)), "36");
         assert_eq!(style.code(&entry("a", Kind::File)), "0");
+        assert_eq!(style.code(&entry("sda", Kind::BlockDevice)), "34");
+        assert_eq!(style.code(&entry("null", Kind::CharDevice)), "35");
     }
     #[test]
     fn ordinary_files_keep_the_default_foreground() {

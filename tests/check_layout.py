@@ -120,9 +120,12 @@ def main():
         for environment in [{}, {"TERM_PROGRAM": "other"}, {"TMUX": "test"}, {"TERM": "dumb"}]:
             automatic = run([text], environment=environment)
             detailed = plain(run(["-l", text], environment=environment))
-            assert detailed.startswith(b"total ") and detailed.count(b"-rw") == 5
-            assert plain(automatic).count(b"-rw") == 5
-            assert [line.split()[-1] for line in detailed.splitlines()[1:]] == [b"a", b"bb", b"ccc", b"d", b"ee"]
+            detailed_lines = detailed.splitlines()
+            automatic_lines = plain(automatic).splitlines()
+            assert detailed_lines[0].startswith(b"total ")
+            assert sum(line.startswith(b"-rw") for line in detailed_lines[1:]) == 5, detailed
+            assert sum(line.startswith(b"-rw") for line in automatic_lines) == 5, automatic
+            assert [line.split()[-1] for line in detailed_lines[1:]] == [b"a", b"bb", b"ccc", b"d", b"ee"]
             cases += 1
         assert plain(run(["--columns", text], cols=11)) == b"a    d\nbb   ee\nccc\n"
         assert plain(run(["-x", "--columns", text], cols=11)) == b"a    d\nbb   ee\nccc\n"
@@ -183,6 +186,21 @@ def main():
             assert piped.stdout == b"image-0.png\nimage-1.png\nimage-2.png\nimage-3.png\ntext-0\ntext-1\ntext-2\ntext-3\n"
             assert not piped.stderr
             cases += 1
+
+        # A directory dominated by dangling image links must fall back to the
+        # long text view with real metadata (never ? ? ? ? placeholders).
+        dangling_dir = root / "dangling-images"
+        dangling_dir.mkdir()
+        for i in range(4):
+            (dangling_dir / f"gone-{i}.png").symlink_to("missing.png")
+        (dangling_dir / "notes.txt").write_text("hello")
+        data = run([dangling_dir], **geometry)
+        assert not images(data)
+        lines = plain(data).splitlines()
+        assert len(lines) == 5 and not any(b"? " in line for line in lines), lines
+        assert sum(line.startswith(b"lrwx") for line in lines) == 4, lines
+        assert sum(line.startswith(b"-rw") for line in lines) == 1, lines
+        cases += 1
 
         # Small mixed directories and lone operands preview without special flags.
         one = root / "one"
