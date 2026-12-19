@@ -38,14 +38,6 @@ struct DirectoryFrame {
 }
 
 fn main() -> std::process::ExitCode {
-    // A decoder panic on a preview worker becomes error artwork, like any
-    // failed preview; keep it quiet. Other panics still report normally.
-    let report = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        if std::thread::current().name() != Some(pool::THREAD_NAME) {
-            report(info);
-        }
-    }));
     let opts = match cli::parse(std::env::args_os().skip(1)) {
         Ok(opts) => opts,
         Err(e) => {
@@ -146,15 +138,16 @@ fn run<W: Write>(opts: &cli::Options, out: &mut W) -> io::Result<u8> {
     let mut budget = preview::Budget::new(opts.preview_limit);
     let mut cache = cache::Cache::new(opts.cache_path());
     let mut art = preview::Artwork::default();
+    let mut owners = metadata::FormatCache::default();
     let mut explained = opts.layout_notice().is_some();
     // `dir` holds the entries (empty for file operands); `path` names the
     // listing in diagnostics.
     let mut render = |out: &mut W,
                       dir: &Path,
                       entries: &[entry::Entry],
-                      path: &std::ffi::OsStr|
+                      path: &std::ffi::OsStr,
+                      choice: layout::Choice|
      -> io::Result<()> {
-        let choice = layout::choose(entries, &term, opts);
         // An explicit grid request this terminal cannot show gets one notice.
         if choice.unavailable
             && !opts.diagnose
@@ -219,6 +212,7 @@ fn run<W: Write>(opts: &cli::Options, out: &mut W) -> io::Result<u8> {
                 entries,
                 opts,
                 &style,
+                &mut owners,
                 Some(preview::Previews {
                     term: &term,
                     budget: &mut budget,
@@ -252,13 +246,12 @@ fn run<W: Write>(opts: &cli::Options, out: &mut W) -> io::Result<u8> {
         }
     }
     if !files.entries.is_empty() {
-        let long = layout::choose(&files.entries, &term, opts).layout == layout::Layout::Long;
+        let choice = layout::choose(&files.entries, &term, opts);
         entry::prepare(
             &mut files,
             opts,
-            long,
+            choice.layout == layout::Layout::Long,
             !opts.diagnose && style.needs_mode(),
-            style.needs_mode() || term.kitty,
         );
         report(&files.errors);
         render(
@@ -270,6 +263,7 @@ fn run<W: Write>(opts: &cli::Options, out: &mut W) -> io::Result<u8> {
             } else {
                 std::ffi::OsStr::new("(file operands)")
             },
+            choice,
         )?;
         printed = true;
     }
@@ -314,20 +308,25 @@ fn run<W: Write>(opts: &cli::Options, out: &mut W) -> io::Result<u8> {
             None
         };
         let mut listing = entry::read_directory(&path, opts, classify);
-        if listing.valid {
-            let long = layout::choose(&listing.entries, &term, opts).layout == layout::Layout::Long;
+        let choice = if listing.valid {
+            if style.needs_mode() || term.kitty {
+                entry::resolve_links(&mut listing);
+            }
+            let choice = layout::choose(&listing.entries, &term, opts);
             entry::prepare(
                 &mut listing,
                 opts,
-                long,
+                choice.layout == layout::Layout::Long,
                 !opts.diagnose && style.needs_mode(),
-                style.needs_mode() || term.kitty,
             );
-        }
+            Some(choice)
+        } else {
+            None
+        };
         report(&listing.errors);
-        if !listing.valid {
+        let Some(choice) = choice else {
             continue;
-        }
+        };
         if (opts.paths.len() > 1 || opts.recursive) && !opts.diagnose {
             if printed {
                 writeln!(out)?;
@@ -335,7 +334,13 @@ fn run<W: Write>(opts: &cli::Options, out: &mut W) -> io::Result<u8> {
             style.paint(out, "1;34", &display::escape(path.as_os_str()))?;
             writeln!(out, ":")?;
         }
-        render(out, &listing.dir, &listing.entries, path.as_os_str())?;
+        render(
+            out,
+            &listing.dir,
+            &listing.entries,
+            path.as_os_str(),
+            choice,
+        )?;
         printed = true;
         if let Some(identity) = identity {
             let children: Vec<_> = listing

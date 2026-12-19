@@ -18,7 +18,8 @@ pub enum Kind {
     Link,
     Pipe,
     Socket,
-    Device,
+    BlockDevice,
+    CharDevice,
     Unknown,
 }
 impl Kind {
@@ -33,8 +34,10 @@ impl Kind {
             Self::Pipe
         } else if t.is_socket() {
             Self::Socket
-        } else if t.is_block_device() || t.is_char_device() {
-            Self::Device
+        } else if t.is_block_device() {
+            Self::BlockDevice
+        } else if t.is_char_device() {
+            Self::CharDevice
         } else {
             Self::Unknown
         }
@@ -141,7 +144,7 @@ impl Entry {
             Kind::Directory => Icon::Folder,
             Kind::Link if self.broken => Icon::BrokenLink,
             Kind::Link => Icon::Link,
-            Kind::Pipe | Kind::Socket | Kind::Device => Icon::Special,
+            Kind::Pipe | Kind::Socket | Kind::BlockDevice | Kind::CharDevice => Icon::Special,
             Kind::Unknown => Icon::Error,
             Kind::File => match self.class.category {
                 Category::Image => Icon::Image,
@@ -310,35 +313,44 @@ pub fn read_directory(path: &Path, opts: &Options, classify: bool) -> Listing {
     result
 }
 
-// Select the layout before reading per-entry metadata. Automatic grids and plain
-// pipes do not pay for long details, and styling never causes a second stat.
-// `resolve_links` adds one target check per symlink so dangling links stand out.
-pub fn prepare(
-    listing: &mut Listing,
-    opts: &Options,
-    long: bool,
-    need_mode: bool,
-    resolve_links: bool,
-) {
-    let need_metadata = long || opts.needs_metadata();
-    // One reusable path buffer: no per-entry path allocation for stats.
+/// Check whether symlinks in `listing` are dangling before layout selection so
+/// grids, styling and long metadata agree on preview candidates.
+pub fn resolve_links(listing: &mut Listing) {
+    if !listing
+        .entries
+        .iter()
+        .any(|e| e.kind == Kind::Link && !e.broken && e.metadata.is_none())
+    {
+        return;
+    }
     let mut path = listing.dir.clone();
     for entry in &mut listing.entries {
-        let check_link =
-            resolve_links && entry.kind == Kind::Link && !entry.broken && entry.metadata.is_none();
-        let read_metadata =
-            entry.metadata.is_none() && (need_metadata || (need_mode && entry.kind == Kind::File));
-        if !check_link && !read_metadata {
+        if entry.kind != Kind::Link || entry.broken || entry.metadata.is_some() {
             continue;
         }
-        // push/pop is not reversible for "." or multi-component operands.
-        // Restore the base while retaining the buffer allocation instead.
         path.clone_from(&listing.dir);
         path.push(&entry.name);
-        if check_link {
-            entry.broken = fs::metadata(&path).is_err();
-        }
-        if read_metadata {
+        entry.broken = fs::metadata(&path).is_err();
+    }
+}
+
+// Select the layout before reading per-entry metadata. Automatic grids and plain
+// pipes do not pay for long details, and styling never causes a second stat.
+pub fn prepare(listing: &mut Listing, opts: &Options, long: bool, need_mode: bool) {
+    let need_metadata = long || opts.needs_metadata();
+    if need_metadata || need_mode {
+        // One reusable path buffer: no per-entry path allocation for stats.
+        let mut path = listing.dir.clone();
+        for entry in &mut listing.entries {
+            let read_metadata = entry.metadata.is_none()
+                && (need_metadata || (need_mode && entry.kind == Kind::File));
+            if !read_metadata {
+                continue;
+            }
+            // push/pop is not reversible for "." or multi-component operands.
+            // Restore the base while retaining the buffer allocation instead.
+            path.clone_from(&listing.dir);
+            path.push(&entry.name);
             // Resolved -L links already have target metadata. All remaining
             // entries intentionally use lstat, including broken links.
             match fs::symlink_metadata(&path) {

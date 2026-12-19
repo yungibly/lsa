@@ -4,12 +4,26 @@
 //! bounded by the few jobs in flight. A job that panics yields `None`.
 use std::{
     panic::{self, AssertUnwindSafe},
-    sync::{Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{Condvar, Mutex, MutexGuard, Once, PoisonError},
     thread,
 };
 
 /// Worker thread name; the process panic hook keeps these threads quiet.
-pub const THREAD_NAME: &str = "lsa-preview";
+const THREAD_NAME: &str = "lsa-preview";
+
+fn install_panic_hook() {
+    static HOOK: Once = Once::new();
+    HOOK.call_once(|| {
+        // A decoder panic on a preview worker becomes error artwork, like any
+        // failed preview; keep it quiet. Other panics still report normally.
+        let report = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            if thread::current().name() != Some(THREAD_NAME) {
+                report(info);
+            }
+        }));
+    });
+}
 
 struct State<T> {
     claimed: usize,
@@ -127,10 +141,14 @@ pub fn ordered<J: Sync, T: Send, W: Fn(&J) -> T + Sync, R>(
         room: Condvar::new(),
         window: 2 * workers.max(1),
     };
+    let count = workers.min(jobs.len());
+    if count > 0 {
+        install_panic_hook();
+    }
     thread::scope(|scope| {
         let _stop = Stop(&shared);
         let mut started = 0;
-        for _ in 0..workers.min(jobs.len()) {
+        for _ in 0..count {
             // Match the main thread's stack; decoders run here instead.
             let spawned = thread::Builder::new()
                 .name(THREAD_NAME.into())

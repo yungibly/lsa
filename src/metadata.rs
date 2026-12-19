@@ -80,9 +80,14 @@ fn selected(opts: &Options) -> Vec<Field> {
     fields
 }
 
-struct FormatCache {
-    users: std::collections::HashMap<u32, String>,
-    groups: std::collections::HashMap<u32, String>,
+const OWNER_SLOTS: usize = 128;
+
+pub struct FormatCache {
+    // Bounded direct-mapped caches: O(1) memory, shared across recursive
+    // listings, without silently degrading UID/GID #65+ to numeric IDs.
+    users: Vec<Option<(u32, String, usize)>>,
+    groups: Vec<Option<(u32, String, usize)>>,
+    lookup_buf: Vec<u8>,
     // Directory entries often share timestamps. Retain 64 exact-second values,
     // avoiding repeated localtime_r work in both width and output passes.
     times: [Option<(i64, Option<Timestamp>)>; 64],
@@ -90,8 +95,9 @@ struct FormatCache {
 impl Default for FormatCache {
     fn default() -> Self {
         Self {
-            users: Default::default(),
-            groups: Default::default(),
+            users: Vec::new(),
+            groups: Vec::new(),
+            lookup_buf: Vec::new(),
             times: std::array::from_fn(|_| None),
         }
     }
@@ -108,71 +114,80 @@ impl FormatCache {
         *slot = Some((seconds, value));
         value
     }
-    fn name(&mut self, id: u32, group: bool) -> Option<&str> {
-        use std::collections::hash_map::Entry;
+    pub fn name(&mut self, id: u32, group: bool) -> &str {
+        self.name_with_width(id, group).0
+    }
+    fn name_with_width(&mut self, id: u32, group: bool) -> (&str, usize) {
+        use unicode_width::UnicodeWidthStr;
         let names = if group {
             &mut self.groups
         } else {
             &mut self.users
         };
-        let at_capacity = names.len() >= 64;
-        let vacant = match names.entry(id) {
-            Entry::Occupied(name) => return Some(name.into_mut().as_str()),
-            Entry::Vacant(_) if at_capacity => return None,
-            Entry::Vacant(name) => name,
-        };
-        // One bounded buffer, including negative lookups cached per invocation.
-        let mut buffer = vec![0u8; 16 * 1024];
-        let name = unsafe {
-            // Reentrant libc APIs write only into the supplied structs/buffer.
-            // Their returned name pointer is consumed before the buffer is freed.
-            if group {
-                let mut record = std::mem::MaybeUninit::<libc::group>::uninit();
-                let mut result = std::ptr::null_mut();
-                if libc::getgrgid_r(
-                    id,
-                    record.as_mut_ptr(),
-                    buffer.as_mut_ptr().cast(),
-                    buffer.len(),
-                    &mut result,
-                ) == 0
-                    && !result.is_null()
-                {
-                    Some(
-                        std::ffi::CStr::from_ptr((*result).gr_name)
-                            .to_bytes()
-                            .to_vec(),
-                    )
-                } else {
-                    None
-                }
-            } else {
-                let mut record = std::mem::MaybeUninit::<libc::passwd>::uninit();
-                let mut result = std::ptr::null_mut();
-                if libc::getpwuid_r(
-                    id,
-                    record.as_mut_ptr(),
-                    buffer.as_mut_ptr().cast(),
-                    buffer.len(),
-                    &mut result,
-                ) == 0
-                    && !result.is_null()
-                {
-                    Some(
-                        std::ffi::CStr::from_ptr((*result).pw_name)
-                            .to_bytes()
-                            .to_vec(),
-                    )
-                } else {
-                    None
-                }
+        if names.is_empty() {
+            names.resize_with(OWNER_SLOTS, || None);
+        }
+        let index = (id.wrapping_mul(0x9e37_79b9) >> 25) as usize;
+        let hit = matches!(names[index], Some((cached_id, _, _)) if cached_id == id);
+        if !hit {
+            if self.lookup_buf.is_empty() {
+                self.lookup_buf.resize(16 * 1024, 0);
             }
-        };
-        use std::os::unix::ffi::OsStrExt;
-        let name = name
-            .map(|bytes| escape(std::ffi::OsStr::from_bytes(&bytes)))
-            .unwrap_or_else(|| id.to_string());
-        Some(vacant.insert(name).as_str())
+            let buffer = &mut self.lookup_buf;
+            let name = unsafe {
+                // Reentrant libc APIs write only into the supplied structs/buffer.
+                // Their returned name pointer is consumed before the buffer is reused.
+                if group {
+                    let mut record = std::mem::MaybeUninit::<libc::group>::uninit();
+                    let mut result = std::ptr::null_mut();
+                    if libc::getgrgid_r(
+                        id,
+                        record.as_mut_ptr(),
+                        buffer.as_mut_ptr().cast(),
+                        buffer.len(),
+                        &mut result,
+                    ) == 0
+                        && !result.is_null()
+                    {
+                        Some(
+                            std::ffi::CStr::from_ptr((*result).gr_name)
+                                .to_bytes()
+                                .to_vec(),
+                        )
+                    } else {
+                        None
+                    }
+                } else {
+                    let mut record = std::mem::MaybeUninit::<libc::passwd>::uninit();
+                    let mut result = std::ptr::null_mut();
+                    if libc::getpwuid_r(
+                        id,
+                        record.as_mut_ptr(),
+                        buffer.as_mut_ptr().cast(),
+                        buffer.len(),
+                        &mut result,
+                    ) == 0
+                        && !result.is_null()
+                    {
+                        Some(
+                            std::ffi::CStr::from_ptr((*result).pw_name)
+                                .to_bytes()
+                                .to_vec(),
+                        )
+                    } else {
+                        None
+                    }
+                }
+            };
+            use std::os::unix::ffi::OsStrExt;
+            let name = name
+                .map(|bytes| escape(std::ffi::OsStr::from_bytes(&bytes)))
+                .unwrap_or_else(|| id.to_string());
+            let width = name.width();
+            names[index] = Some((id, name, width));
+        }
+        let (_, name, width) = names[index].as_ref().unwrap();
+        (name.as_str(), *width)
     }
 }
 
@@ -195,17 +210,13 @@ impl Field {
             Self::Links => write!(out, "{}", m.links).unwrap(),
             Self::User | Self::Group => {
                 let id = if self == Self::Group { m.gid } else { m.uid };
-                if let Some(name) = owners.name(id, self == Self::Group) {
-                    out.push_str(name);
-                } else {
-                    write!(out, "{id}").unwrap();
-                }
+                out.push_str(owners.name(id, self == Self::Group));
             }
             Self::Uid => write!(out, "{}", m.uid).unwrap(),
             Self::Gid => write!(out, "{}", m.gid).unwrap(),
             // A directory's byte count describes its index, not its contents.
             Self::Size if entry.kind == Kind::Directory => out.push('-'),
-            Self::Size if entry.kind == Kind::Device => {
+            Self::Size if matches!(entry.kind, Kind::BlockDevice | Kind::CharDevice) => {
                 write!(
                     out,
                     "{},{}",
@@ -247,11 +258,11 @@ pub fn write(
     entries: &[Entry],
     opts: &Options,
     style: &Style,
+    owners: &mut FormatCache,
     previews: Option<Previews<'_, '_>>,
 ) -> io::Result<()> {
     use unicode_width::UnicodeWidthStr;
     let fields = &selected(opts);
-    let mut owners = FormatCache::default();
     // Reuse field storage across alignment and output; retain no formatted
     // metadata strings per entry, including numeric account-cache fallbacks.
     let mut value = String::with_capacity(32);
@@ -308,7 +319,7 @@ pub fn write(
             let width = if *field == Field::Modified && entry.metadata.is_some() {
                 time_width(times[row], opts.twelve_hour)
             } else {
-                field.value(&mut value, entry, opts, &mut owners, None);
+                field.value(&mut value, entry, opts, owners, None);
                 if *field == Field::Mode
                     && let Some(marker) = markers.get(row).copied().flatten()
                 {
@@ -414,7 +425,7 @@ pub fn write(
                             &mut value,
                             entry,
                             opts,
-                            &mut owners,
+                            owners,
                             times.get(row).copied().flatten(),
                         );
                         if *field == Field::Mode
@@ -513,6 +524,7 @@ pub fn write(
                             &entry.path(dir),
                             entry.kind == Kind::Link,
                             opts,
+                            owners,
                         )?;
                     }
                 }
@@ -581,7 +593,7 @@ fn size(out: &mut String, n: u64, human: bool) {
     for u in ["K", "M", "G", "T", "P", "E"] {
         v /= 1024.0;
         unit = u;
-        if v < 1024.0 {
+        if v < 1023.95 {
             break;
         }
     }
@@ -740,6 +752,7 @@ mod tests {
             &[entry],
             &opts,
             &Style::default(),
+            &mut FormatCache::default(),
             None,
         )
         .unwrap();
@@ -799,6 +812,7 @@ mod tests {
             &[folder, file],
             &opts,
             &Style::default(),
+            &mut FormatCache::default(),
             None,
         )
         .unwrap();
@@ -812,7 +826,16 @@ mod tests {
             ..opts
         };
         let mut out = Vec::new();
-        write(&mut out, Path::new(""), &[file], &opts, &style, None).unwrap();
+        write(
+            &mut out,
+            Path::new(""),
+            &[file],
+            &opts,
+            &style,
+            &mut FormatCache::default(),
+            None,
+        )
+        .unwrap();
         let expected = "\x1b[0;2m-\x1b[0;33mr\x1b[0;31mw\x1b[0;2m-\x1b[0;33mr\x1b[0;2m--\x1b[0;33mr\x1b[0;2m--\x1b[0m file\n";
         assert_eq!(String::from_utf8(out).unwrap(), expected);
     }
@@ -834,8 +857,11 @@ mod tests {
             (1024, true, "1.0K"),
             (1536, true, "1.5K"),
             (1536, false, "1536"),
-            (1024 * 1024 - 1, true, "1024.0K"),
+            (1024 * 1024 - 52, true, "1023.9K"),
+            (1024 * 1024 - 51, true, "1.0M"),
+            (1024 * 1024 - 1, true, "1.0M"),
             (1024 * 1024, true, "1.0M"),
+            (1024_u64.pow(3) - 1, true, "1.0G"),
             (u64::MAX, true, "16.0E"),
             (u64::MAX, false, "18446744073709551615"),
         ] {
@@ -846,24 +872,22 @@ mod tests {
     }
 
     #[test]
-    fn account_cache_bound_keeps_names_and_numeric_fallbacks() {
+    fn account_cache_stays_bounded_while_resolving_past_capacity() {
         let mut owners = FormatCache::default();
-        for id in 0..64 {
-            owners.users.insert(id, "owner".into());
-            owners.groups.insert(id, "group".into());
+        // Fill every slot, then look up the real current user and an unknown ID:
+        // cache storage stays bounded at OWNER_SLOTS without degrading valid
+        // owners to numeric IDs.
+        for id in 0..(OWNER_SLOTS as u32 + 16) {
+            let _ = owners.name(id, false);
+            let _ = owners.name(id, true);
         }
-        for group in [false, true] {
-            assert_eq!(
-                owners.name(63, group),
-                Some(if group { "group" } else { "owner" })
-            );
-            assert_eq!(owners.name(u32::MAX, group), None);
-        }
+        assert_eq!(owners.users.len(), OWNER_SLOTS);
+        assert_eq!(owners.groups.len(), OWNER_SLOTS);
         let mut entry = Entry::new("entry", Kind::File);
         entry.metadata = Some(Box::new(crate::entry::Details {
             mode: 0,
             uid: u32::MAX,
-            gid: 63,
+            gid: 0,
             len: 0,
             links: u64::MAX,
             inode: u64::MAX,
@@ -878,9 +902,8 @@ mod tests {
         for (field, expected) in [
             (Field::Links, "18446744073709551615"),
             (Field::User, "4294967295"),
-            (Field::Group, "group"),
             (Field::Uid, "4294967295"),
-            (Field::Gid, "63"),
+            (Field::Gid, "0"),
             (Field::Size, "0"),
             (Field::Inode, "18446744073709551615"),
             (Field::Allocated, "18446744073709551615"),
@@ -888,11 +911,15 @@ mod tests {
             field.value(&mut value, &entry, &opts, &mut owners, None);
             assert_eq!(value, expected);
         }
+        // Current user still resolves even after >OWNER_SLOTS prior IDs.
+        let uid = unsafe { libc::geteuid() };
+        let expected_user = FormatCache::default().name(uid, false).to_owned();
+        assert_eq!(owners.name(uid, false), expected_user);
         entry.metadata = None;
         Field::User.value(&mut value, &entry, &opts, &mut owners, None);
         assert_eq!(value, "?");
-        assert_eq!(owners.users.len(), 64);
-        assert_eq!(owners.groups.len(), 64);
+        assert_eq!(owners.users.len(), OWNER_SLOTS);
+        assert_eq!(owners.groups.len(), OWNER_SLOTS);
     }
 
     #[test]
@@ -922,28 +949,30 @@ mod tests {
 
     #[test]
     fn devices_show_major_minor_numbers_instead_of_size() {
-        let mut device = Entry::new("device", Kind::Device);
-        device.metadata = Some(Box::new(crate::entry::Details {
-            mode: 0,
-            uid: 0,
-            gid: 0,
-            len: 999,
-            links: 1,
-            inode: 0,
-            blocks: 0,
-            rdev: libc::makedev(12, 34) as u64,
-            flags: 0,
-            modified: 0,
-            modified_nsec: 0,
-        }));
-        let mut value = String::new();
-        Field::Size.value(
-            &mut value,
-            &device,
-            &Options::default(),
-            &mut FormatCache::default(),
-            None,
-        );
-        assert_eq!(value, "12,34");
+        for kind in [Kind::BlockDevice, Kind::CharDevice] {
+            let mut device = Entry::new("device", kind);
+            device.metadata = Some(Box::new(crate::entry::Details {
+                mode: 0,
+                uid: 0,
+                gid: 0,
+                len: 999,
+                links: 1,
+                inode: 0,
+                blocks: 0,
+                rdev: libc::makedev(12, 34) as u64,
+                flags: 0,
+                modified: 0,
+                modified_nsec: 0,
+            }));
+            let mut value = String::new();
+            Field::Size.value(
+                &mut value,
+                &device,
+                &Options::default(),
+                &mut FormatCache::default(),
+                None,
+            );
+            assert_eq!(value, "12,34");
+        }
     }
 }
