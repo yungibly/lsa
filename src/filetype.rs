@@ -18,67 +18,132 @@ pub struct Classification {
     pub preview: bool,
 }
 
-// Decoded by the bundled Rust decoders on every platform.
-const RUST_PREVIEW: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "bmp", "svg", "ico"];
-/// Decoded by macOS ImageIO: HEIF/AVIF, TIFF, JPEG XL, Photoshop and camera
-/// RAW (through its embedded previews).
-const SYSTEM_PREVIEW: &[&str] = &[
-    "heic", "heif", "avif", "tif", "tiff", "jxl", "psd", "dng", "cr2", "cr3", "nef", "nrw", "arw",
-    "raf", "orf", "rw2", "pef", "srw",
-];
+pub const ORDINARY: Classification = Classification {
+    category: Category::File,
+    preview: false,
+};
 
-fn extension(path: &Path) -> &str {
-    path.extension().and_then(|s| s.to_str()).unwrap_or("")
+// All recognized extensions are 1..=6 ASCII bytes; copy and fold on stack for
+// constant-time dispatch with no per-entry heap allocation or linear scan.
+fn folded_extension(path: &Path, buf: &mut [u8; 8]) -> Option<usize> {
+    let ext = path.extension()?.as_encoded_bytes();
+    if ext.is_empty() || ext.len() > buf.len() || !ext.is_ascii() {
+        return None;
+    }
+    buf[..ext.len()].copy_from_slice(ext);
+    buf[..ext.len()].make_ascii_lowercase();
+    Some(ext.len())
 }
 
-fn any(extension: &str, extensions: &[&str]) -> bool {
-    extensions.iter().any(|s| extension.eq_ignore_ascii_case(s))
+fn is_system_preview(ext: &[u8]) -> bool {
+    matches!(
+        ext,
+        b"heic"
+            | b"heif"
+            | b"avif"
+            | b"tif"
+            | b"tiff"
+            | b"jxl"
+            | b"psd"
+            | b"dng"
+            | b"cr2"
+            | b"cr3"
+            | b"nef"
+            | b"nrw"
+            | b"arw"
+            | b"raf"
+            | b"orf"
+            | b"rw2"
+            | b"pef"
+            | b"srw"
+    )
 }
 
 /// Sources macOS decodes with ImageIO, including JPEG for its reduced-
 /// resolution decoding. Content is still checked before decoding.
 pub fn system_decoder(path: &Path) -> bool {
-    cfg!(target_os = "macos") && {
-        let extension = extension(path);
-        any(extension, SYSTEM_PREVIEW) || any(extension, &["jpg", "jpeg"])
+    if !cfg!(target_os = "macos") {
+        return false;
     }
+    let mut buf = [0u8; 8];
+    let Some(len) = folded_extension(path, &mut buf) else {
+        return false;
+    };
+    let ext = &buf[..len];
+    matches!(ext, b"jpg" | b"jpeg") || is_system_preview(ext)
 }
 
 /// One filename-only classification for styling and decoder eligibility. Unknown
 /// extensions remain ordinary files; no content sniffing on the text path.
 pub fn classify(path: &Path) -> Classification {
-    let extension = extension(path);
-    let is = |extensions: &[&str]| any(extension, extensions);
-    let preview = is(RUST_PREVIEW) || (cfg!(target_os = "macos") && is(SYSTEM_PREVIEW));
-    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    let category = if preview || is(SYSTEM_PREVIEW) || is(&["raw"]) {
-        Category::Image
-    } else if is(&["mp4", "mov", "mkv", "webm", "avi", "m4v", "mpeg", "mpg"]) {
-        Category::Video
-    } else if is(&["mp3", "wav", "flac", "ogg", "m4a", "aac", "aiff", "opus"]) {
-        Category::Audio
-    } else if is(&[
-        "zip", "gz", "xz", "bz2", "zst", "tar", "7z", "rar", "dmg", "iso", "tgz",
-    ]) {
-        Category::Archive
-    } else if is(&[
-        "rs", "py", "js", "ts", "tsx", "jsx", "go", "c", "h", "cpp", "hpp", "swift", "rb", "java",
-        "sh", "bash", "zsh", "html", "css", "sql", "lua", "kt", "svelte", "vue",
-    ]) {
-        Category::Code
-    } else if is(&["json", "toml", "yaml", "yml", "xml", "ini", "conf", "lock"])
-        || [".gitignore", "Makefile", "Dockerfile"].contains(&name)
-    {
-        Category::Config
-    } else if is(&[
-        "md", "txt", "pdf", "doc", "docx", "rtf", "csv", "xlsx", "log", "odt", "epub",
-    ]) || ["LICENSE", "README"].contains(&name)
-    {
-        Category::Document
-    } else {
-        Category::File
-    };
-    Classification { category, preview }
+    let mut buf = [0u8; 8];
+    if let Some(len) = folded_extension(path, &mut buf) {
+        let ext = &buf[..len];
+        return match ext {
+            b"jpg" | b"jpeg" | b"png" | b"gif" | b"webp" | b"bmp" | b"svg" | b"ico" => {
+                Classification {
+                    category: Category::Image,
+                    preview: true,
+                }
+            }
+            e if is_system_preview(e) => Classification {
+                category: Category::Image,
+                preview: cfg!(target_os = "macos"),
+            },
+            b"raw" => Classification {
+                category: Category::Image,
+                preview: false,
+            },
+            b"mp4" | b"mov" | b"mkv" | b"webm" | b"avi" | b"m4v" | b"mpeg" | b"mpg" => {
+                Classification {
+                    category: Category::Video,
+                    preview: false,
+                }
+            }
+            b"mp3" | b"wav" | b"flac" | b"ogg" | b"m4a" | b"aac" | b"aiff" | b"opus" => {
+                Classification {
+                    category: Category::Audio,
+                    preview: false,
+                }
+            }
+            b"zip" | b"gz" | b"xz" | b"bz2" | b"zst" | b"tar" | b"7z" | b"rar" | b"dmg"
+            | b"iso" | b"tgz" => Classification {
+                category: Category::Archive,
+                preview: false,
+            },
+            b"rs" | b"py" | b"js" | b"ts" | b"tsx" | b"jsx" | b"go" | b"c" | b"h" | b"cpp"
+            | b"hpp" | b"swift" | b"rb" | b"java" | b"sh" | b"bash" | b"zsh" | b"html" | b"css"
+            | b"sql" | b"lua" | b"kt" | b"svelte" | b"vue" => Classification {
+                category: Category::Code,
+                preview: false,
+            },
+            b"json" | b"toml" | b"yaml" | b"yml" | b"xml" | b"ini" | b"conf" | b"lock" => {
+                Classification {
+                    category: Category::Config,
+                    preview: false,
+                }
+            }
+            b"md" | b"txt" | b"pdf" | b"doc" | b"docx" | b"rtf" | b"csv" | b"xlsx" | b"log"
+            | b"odt" | b"epub" => Classification {
+                category: Category::Document,
+                preview: false,
+            },
+            _ => ORDINARY,
+        };
+    }
+    // Special extensionless names (`.gitignore` also has no Path::extension).
+    let name = path.file_name().map_or(&[][..], |s| s.as_encoded_bytes());
+    match name {
+        b".gitignore" | b"Makefile" | b"Dockerfile" => Classification {
+            category: Category::Config,
+            preview: false,
+        },
+        b"LICENSE" | b"README" => Classification {
+            category: Category::Document,
+            preview: false,
+        },
+        _ => ORDINARY,
+    }
 }
 
 #[cfg(test)]

@@ -2,19 +2,33 @@ use std::{borrow::Cow, ffi::OsStr, fmt::Write};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+/// True when `bytes` are printable ASCII requiring no escaping, which also
+/// implies valid UTF-8 and display width equal to byte length.
+#[inline]
+pub fn is_plain_ascii(bytes: &[u8], question_marks: bool) -> bool {
+    bytes
+        .iter()
+        .all(|&b| (0x20..0x7f).contains(&b) && (question_marks || b != b'\\'))
+}
+
 // UTF-8 remains readable; invalid bytes and terminal controls remain unambiguous.
 pub fn escape(name: &OsStr) -> String {
     escaped(name).into_owned()
 }
 
 pub fn escaped(name: &OsStr) -> Cow<'_, str> {
+    let bytes = name.as_encoded_bytes();
+    if is_plain_ascii(bytes, false) {
+        // SAFETY: every byte is in 0x20..0x7f, which is valid ASCII/UTF-8.
+        return Cow::Borrowed(unsafe { std::str::from_utf8_unchecked(bytes) });
+    }
     if let Some(text) = name.to_str()
         && !text.chars().any(needs_escape)
     {
         return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(name.len());
-    for chunk in name.as_encoded_bytes().utf8_chunks() {
+    for chunk in bytes.utf8_chunks() {
         for c in chunk.valid().chars() {
             match c {
                 '\\' => out.push_str("\\\\"),
@@ -40,6 +54,11 @@ pub fn filename(name: &OsStr, question_marks: bool) -> Cow<'_, str> {
     if !question_marks {
         return escaped(name);
     }
+    let bytes = name.as_encoded_bytes();
+    if is_plain_ascii(bytes, true) {
+        // SAFETY: every byte is in 0x20..0x7f, which is valid ASCII/UTF-8.
+        return Cow::Borrowed(unsafe { std::str::from_utf8_unchecked(bytes) });
+    }
     let unsafe_char = |c| c != '\\' && needs_escape(c);
     if let Some(text) = name.to_str()
         && !text.chars().any(unsafe_char)
@@ -47,7 +66,7 @@ pub fn filename(name: &OsStr, question_marks: bool) -> Cow<'_, str> {
         return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(name.len());
-    for chunk in name.as_encoded_bytes().utf8_chunks() {
+    for chunk in bytes.utf8_chunks() {
         for c in chunk.valid().chars() {
             out.push(if unsafe_char(c) { '?' } else { c });
         }
@@ -56,6 +75,30 @@ pub fn filename(name: &OsStr, question_marks: bool) -> Cow<'_, str> {
         }
     }
     Cow::Owned(out)
+}
+
+/// Display width of `filename(name, question_marks)` without UTF-8 or Unicode
+/// table lookups on the common printable-ASCII path.
+#[inline]
+pub fn filename_width(name: &OsStr, question_marks: bool) -> usize {
+    let bytes = name.as_encoded_bytes();
+    if is_plain_ascii(bytes, question_marks) {
+        bytes.len()
+    } else {
+        filename(name, question_marks).width()
+    }
+}
+
+/// Write `count` ASCII spaces without `core::fmt` padding overhead.
+#[inline]
+pub fn write_spaces(out: &mut impl std::io::Write, mut count: usize) -> std::io::Result<()> {
+    const SPACES: [u8; 64] = [b' '; 64];
+    while count > 0 {
+        let chunk = count.min(SPACES.len());
+        out.write_all(&SPACES[..chunk])?;
+        count -= chunk;
+    }
+    Ok(())
 }
 
 fn needs_escape(c: char) -> bool {
