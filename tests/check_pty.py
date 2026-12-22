@@ -29,7 +29,9 @@ def capture(args, *, cols=80, rows=24, pixels=(640, 384), environment=None, pref
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, *pixels))
     before = termios.tcgetattr(slave)
     env = os.environ.copy()
-    for name in ["TMUX", "STY", "ZELLIJ", "LS_COLORS", "NO_COLOR", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]:
+    for name in ["TMUX", "STY", "ZELLIJ", "LS_COLORS", "NO_COLOR", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY",
+                 "NVIM", "VIM_TERMINAL", "INSIDE_EMACS", "TERMINAL_EMULATOR", "WSL_DISTRO_NAME", "KONSOLE_VERSION",
+                 "TERM_PROGRAM_VERSION"]:
         env.pop(name, None)
     # No default thumbnail cache: checks must not read or write the user's.
     env.update(TERM="xterm-ghostty", TERM_PROGRAM="ghostty", HOME="", XDG_CACHE_HOME="")
@@ -262,6 +264,17 @@ def main():
             # The automatic path emits exactly what the user checked with the override.
             assert data == capture(["--protocol=kitty", *args, many], environment=env)[1]
             runs += 1
+    # Terminals that claim support, from a version that keeps images in place.
+    for env in [{"TERM_PROGRAM": "WezTerm", "TERM_PROGRAM_VERSION": "20240203-110809-5046fc22"},
+                {"TERM_PROGRAM": "iTerm.app", "TERM_PROGRAM_VERSION": "3.7.10"},
+                {"TERM_PROGRAM": None, "KONSOLE_VERSION": "251201"}]:
+        code, data, err, _ = capture([many], environment={"TERM": "xterm-256color", **env})
+        assert code == 0 and not err and len(images(data)) == 40, (env, err)
+        runs += 1
+    for env in [{"TERM_PROGRAM": "iTerm.app", "TERM_PROGRAM_VERSION": "3.5.0"}, {"NVIM": "/tmp/nvim.sock"}]:
+        code, data, err, _ = capture([many], environment={"TERM": "xterm-256color", **env})
+        assert code == 0 and not err and not images(data) and b"image-00.png" in data, env
+        runs += 1
     for env, reason in [({"TERM_PROGRAM": "rex", "TERM": "tmux-256color", "TMUX": "test"}, b"multiplexer"),
                         ({"TERM_PROGRAM": "rex", "TERM": "xterm-rex", "SSH_TTY": "/dev/pts/1"}, b"SSH session"),
                         ({"TERM_PROGRAM": "rex", "TERM": "dumb"}, b"unknown terminal")]:

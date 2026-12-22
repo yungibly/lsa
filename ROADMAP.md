@@ -80,9 +80,9 @@ symlink policies, and fuller long metadata.
 - **Automatic grid threshold.** Grids start when at least half the entries are
   images. Now that long view carries miniatures, a higher threshold might suit
   mixed folders better. Decide from daily use.
-- **Other terminals.** WezTerm and Konsole implement Kitty graphics; iTerm2 has
-  its own protocol; Sixel is widespread. Add any of them only with real-terminal
-  evidence, as Rex was added in v0.7.1.
+- **Other terminals.** Kitty graphics now start automatically wherever a terminal
+  claims support that covers lsa's commands. Contour qualifies from 0.9; Sixel
+  would add foot, Windows Terminal and VS Code.
 - **Video frames.** WebM/MP4 thumbnails remain deferred: they need a codec stack
   or an external process.
 

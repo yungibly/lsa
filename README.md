@@ -63,11 +63,12 @@ Nerd Font icons are enabled on normal terminals regardless of terminal name,
 including multiplexers. Use a font with Nerd Font glyphs, choose
 `--icon-style=portable` for basic Unicode symbols, or hide icons with `--no-icons`.
 
-Automatic graphics target direct **Ghostty and Kitty** sessions and **Rex**. The
-demo shows real Ghostty rendering; Rex rendering was checked by the user, and
-Kitty rendering is still unverified. Other terminals, SSH and other multiplexers
-get text by default. `--protocol=kitty` can force graphics, but those paths need
-their own testing. [Verified environments →](docs/compatibility.md)
+Images appear automatically in recent versions of **Ghostty, Kitty, Rex, WezTerm,
+iTerm2, Konsole, Warp, Rio and Kaku**. Ghostty and Rex have been checked by eye; the
+others are enabled because they support Kitty graphics, and reports are welcome.
+Other terminals, SSH and multiplexers get text by default, and `--protocol=kitty`
+forces graphics. [Minimum versions](docs/usage.md) ·
+[Verified environments →](docs/compatibility.md)
 
 `-R` prints recursive directory sections with cycle detection and a shared
 preview budget. Familiar flags follow normal shell expectations; natural
