@@ -7,7 +7,8 @@ with complete names. History lives in the [changelog](CHANGELOG.md); evidence in
 
 ## Status
 
-v0.9.0 ([changelog](CHANGELOG.md)) adds:
+[v0.9.0](https://github.com/yungibly/lsa/releases/tag/v0.9.0) ([changelog](CHANGELOG.md))
+is released, on Homebrew too. It adds:
 
 - **Fast large JPEGs on Linux.** `src/jpeg.rs` builds thumbnails from 1/8-scale DC
   data, and photos above 16 MP preview without an EXIF thumbnail.
@@ -21,8 +22,9 @@ v0.9.0 ([changelog](CHANGELOG.md)) adds:
 - **`-X` and `-I PATTERN`.**
 
 Checked by Rust tests, headless PTY/CLI scenarios and measurements on x86-64 Linux,
-and by CI on all four platforms. Nothing in it has been looked at in a real terminal
-yet, and the macOS-only parts have run only in CI.
+and by CI on all four platforms ([results](docs/compatibility.md)). Nothing in it has
+been looked at in a real terminal yet. The macOS-only parts have run only in CI, and
+skipping files that iCloud has not downloaded has no test at all.
 
 The user reported v0.8.0's visual checks as all good on 2026-12-22, without
 recording which items, terminals or versions.
