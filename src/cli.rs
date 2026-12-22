@@ -1,5 +1,10 @@
 use crate::cache::Location;
-use std::{ffi::OsString, path::PathBuf, time::Duration};
+use std::{
+    ffi::{CString, OsString},
+    os::unix::ffi::OsStringExt,
+    path::PathBuf,
+    time::Duration,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Protocol {
@@ -57,6 +62,7 @@ pub enum Sort {
     Name,
     Size,
     Time,
+    Extension,
     None,
 }
 
@@ -102,6 +108,8 @@ pub struct Options {
     pub header: bool,
     pub reverse: bool,
     pub sort: Sort,
+    /// Shell patterns for directory entries to leave out.
+    pub ignore: Vec<CString>,
     pub dirs_first: bool,
     pub directory: bool,
     pub classify: bool,
@@ -162,12 +170,14 @@ Everyday options:
                         Default: follow directory operands unless -l, -d or -F
   -F, --classify        Append / @ * | = type indicators
   -p                    Append / to directories only
-  -t / -S               Sort newest / largest first
+  -I, --ignore=PATTERN  Leave out names matching a shell pattern (repeatable);
+                        quote it: -I '*.o'. Paths you name are always listed
+  -t / -S / -X          Sort newest first / largest first / by extension
   -r, --reverse         Reverse the order within directory groups
   -U                    Keep filesystem order (skip sorting)
   -f                    Include hidden entries and . / .., skip sorting
   -v                    Natural name order (already the default)
-  --sort=name|size|time|none
+  --sort=name|size|time|extension|none
                         Natural, case-insensitive name order is the default
   --dirs-first          Group directories before other entries
   --header              Long output with column headings (implies -l)
@@ -201,7 +211,8 @@ Images:
                         Long output keeps its one-row miniatures
   --no-images           Text only; never open image contents
   --protocol=auto|kitty|none
-                        Auto recognizes Ghostty, Kitty and Rex sessions
+                        Auto recognizes Ghostty, Kitty, Rex, WezTerm, iTerm2,
+                        Konsole, Warp, Rio and Kaku
   --preview-limit=N     Preview attempts across all paths (0..4096; default 256)
   --preview-time=SECONDS|none
                         Longest wait for previews (default 2); names of the
@@ -248,6 +259,14 @@ impl Options {
     fn hidden(&mut self, dots: bool) {
         self.all = true;
         self.dot_entries = dots;
+    }
+    fn ignore(&mut self, pattern: Option<OsString>, option: &str) -> Result<(), String> {
+        let pattern = pattern
+            .filter(|p| !p.is_empty())
+            .and_then(|p| CString::new(p.into_vec()).ok())
+            .ok_or_else(|| format!("{option} requires a pattern"))?;
+        self.ignore.push(pattern);
+        Ok(())
     }
     fn readable_sizes(&mut self) {
         self.human = true;
@@ -444,6 +463,11 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, String
                 }
                 opts.cache_dir = Some(s[12..].into());
             }
+            "--ignore" => {
+                let value = args.next();
+                opts.ignore(value, "--ignore")?;
+            }
+            _ if s.starts_with("--ignore=") => opts.ignore(Some(s[9..].into()), "--ignore")?,
             _ if s == "--width" || s.starts_with("--width=") => {
                 let value = option_value(s, &mut args, "--width requires an integer")?;
                 opts.width = Some(parse_width(&value)?);
@@ -478,14 +502,18 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, String
                 };
             }
             _ if s == "--sort" || s.starts_with("--sort=") => {
-                let value =
-                    option_value(s, &mut args, "--sort requires name, size, time, or none")?;
+                let value = option_value(
+                    s,
+                    &mut args,
+                    "--sort requires name, size, time, extension, or none",
+                )?;
                 opts.sort = match value.as_str() {
                     "name" | "version" => Sort::Name,
                     "size" => Sort::Size,
                     "time" | "modified" => Sort::Time,
+                    "extension" => Sort::Extension,
                     "none" => Sort::None,
-                    _ => return Err("sort must be name, size, time, or none".into()),
+                    _ => return Err("sort must be name, size, time, extension, or none".into()),
                 };
             }
             _ if s == "--protocol" || s.starts_with("--protocol=") => {
@@ -595,6 +623,15 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, String
                         'S' => opts.sort = Sort::Size,
                         'U' => opts.sort = Sort::None,
                         'v' => opts.sort = Sort::Name,
+                        'X' => opts.sort = Sort::Extension,
+                        'I' => {
+                            let value = if flags.as_str().is_empty() {
+                                args.next()
+                            } else {
+                                Some(flags.by_ref().collect::<String>().into())
+                            };
+                            opts.ignore(value, "-I")?;
+                        }
                         'R' => opts.recursive = true,
                         'f' => {
                             opts.hidden(true);
@@ -662,6 +699,30 @@ mod tests {
         let o = args(&["-pv"]).unwrap();
         assert!(o.slash && !o.classify && o.sort == Sort::Name);
         assert_eq!(args(&["-tv"]).unwrap().sort, Sort::Name);
+        for flags in [
+            &["-X"][..],
+            &["-tX"],
+            &["--sort=extension"],
+            &["--sort", "extension"],
+        ] {
+            assert_eq!(args(flags).unwrap().sort, Sort::Extension, "{flags:?}");
+        }
+        for flags in [
+            &["-I", "*.o", "-I*.d"][..],
+            &["-lI", "*.o", "-aI*.d"],
+            &["--ignore=*.o", "--ignore", "*.d"],
+        ] {
+            let o = args(flags).unwrap();
+            assert_eq!(
+                o.ignore,
+                [c"*.o".to_owned(), c"*.d".to_owned()],
+                "{flags:?}"
+            );
+            assert_eq!(o.paths, [PathBuf::from(".")]);
+        }
+        for flags in [&["-I"][..], &["--ignore"], &["--ignore="], &["-I", ""]] {
+            assert!(args(flags).unwrap_err().ends_with("requires a pattern"));
+        }
         let o = args(&["-is"]).unwrap();
         assert!(!o.long && o.inode && o.blocks && o.needs_metadata());
         let o = args(&["-o"]).unwrap();

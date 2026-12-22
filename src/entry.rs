@@ -4,7 +4,7 @@ use crate::{
     filetype::{self, Classification},
 };
 use std::{
-    ffi::{OsStr, OsString},
+    ffi::{CString, OsStr, OsString},
     fs::{self, File, FileType, Metadata, OpenOptions},
     io::{self, Write},
     os::{
@@ -430,6 +430,21 @@ pub fn operand(path: &Path, opts: &Options, classify: bool) -> Listing {
 /// Read one directory. `-L` resolves links before layout selection so a linked
 /// directory is both represented and traversed as a directory. Other policies
 /// retain link identity inside listings. Plain names need no per-file stats.
+/// Whether a shell pattern leaves this name out. As in a shell, wildcards do not
+/// match a leading dot.
+fn ignored(patterns: &[CString], name: &OsStr, buffer: &mut Vec<u8>) -> bool {
+    if patterns.is_empty() {
+        return false;
+    }
+    buffer.clear();
+    buffer.extend_from_slice(name.as_encoded_bytes());
+    buffer.push(0);
+    patterns.iter().any(|pattern| {
+        // SAFETY: both strings are NUL-terminated and outlive the call.
+        unsafe { libc::fnmatch(pattern.as_ptr(), buffer.as_ptr().cast(), libc::FNM_PERIOD) == 0 }
+    })
+}
+
 pub fn read_directory(path: &Path, dirfd: Option<File>, opts: &Options, classify: bool) -> Listing {
     let mut result = Listing {
         dir: path.into(),
@@ -461,8 +476,12 @@ pub fn read_directory(path: &Path, dirfd: Option<File>, opts: &Options, classify
     if opts.dereference == Dereference::All {
         result.ensure_dirfd();
     }
+    let mut name_buf = Vec::new();
     if opts.dot_entries {
         for name in [".", ".."] {
+            if ignored(&opts.ignore, name.as_ref(), &mut name_buf) {
+                continue;
+            }
             result.entries.push(if classify {
                 Entry::new(name, Kind::Directory)
             } else {
@@ -470,7 +489,6 @@ pub fn read_directory(path: &Path, dirfd: Option<File>, opts: &Options, classify
             });
         }
     }
-    let mut name_buf = Vec::new();
     for item in iter {
         let item = match item {
             Ok(item) => item,
@@ -482,7 +500,9 @@ pub fn read_directory(path: &Path, dirfd: Option<File>, opts: &Options, classify
             }
         };
         let name = item.file_name();
-        if !opts.all && name.as_encoded_bytes().starts_with(b".") {
+        if (!opts.all && name.as_encoded_bytes().starts_with(b"."))
+            || ignored(&opts.ignore, &name, &mut name_buf)
+        {
             continue;
         }
         let kind = if need_kind {
@@ -673,6 +693,10 @@ pub fn sort(entries: &mut [Entry], details: &[Details], opts: &Options) {
                 .details(details)
                 .map(|m| (m.modified, m.modified_nsec))
                 .cmp(&a.details(details).map(|m| (m.modified, m.modified_nsec))),
+            Sort::Extension => {
+                let [a, b] = [a, b].map(|e| crate::sort::extension(e.name.as_encoded_bytes()));
+                crate::sort::name(a, b)
+            }
         };
         let within_group = primary
             .then_with(|| crate::sort::name(a.name.as_encoded_bytes(), b.name.as_encoded_bytes()));
@@ -709,8 +733,22 @@ pub fn write_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::CStr;
     #[test]
     fn entry_stays_compact() {
         assert!(std::mem::size_of::<Entry>() <= 32);
+    }
+    #[test]
+    fn ignore_patterns_follow_shell_rules() {
+        let ignored = |pattern: &CStr, name: &str| {
+            ignored(&[pattern.to_owned()], name.as_ref(), &mut Vec::new())
+        };
+        assert!(ignored(c"*.o", "main.o"));
+        assert!(ignored(c"img[0-9]?.png", "img42.png"));
+        assert!(ignored(c"node_modules", "node_modules"));
+        assert!(!ignored(c"*.o", "main.O"));
+        assert!(!ignored(c"*", ".hidden") && !ignored(c"?hidden", ".hidden"));
+        assert!(ignored(c".*", ".hidden") && ignored(c".*", ".."));
+        assert!(!super::ignored(&[], "x".as_ref(), &mut Vec::new()));
     }
 }

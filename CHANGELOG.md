@@ -17,6 +17,14 @@ Previews
   on macOS), private to you and capped at 128 MiB. Repeat listings skip decoding,
   and large galleries no longer evict their own entries. `--no-cache` skips the
   cache; `--clear-cache` empties it.
+- Images appear automatically in WezTerm, iTerm2, Konsole, Warp, Rio and Kaku, in
+  versions whose Kitty graphics support covers what lsa sends. Terminals inside
+  Neovim, Vim, Emacs and JetBrains IDEs no longer inherit graphics by mistake.
+
+Listings
+
+- `-X` / `--sort=extension` sorts by extension.
+- `-I PATTERN` / `--ignore=PATTERN` leaves out matching names.
 
 ## v0.8.0 — 2026-12-18
 

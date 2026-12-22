@@ -17,11 +17,16 @@
 - `-a` includes hidden entries and `.` / `..`; `-A` excludes those two names.
   `-d` lists directory operands themselves. `-F` adds type indicators and
   `-p` marks only directories. `--` ends option parsing.
-- `-t` / `-S` sort newest / largest first, `-r` reverses, and `-U` skips
-  sorting. `-f` includes all entries without sorting. `--dirs-first` groups
+- `-t` / `-S` / `-X` sort newest first / largest first / by extension (names
+  without one come first), `-r` reverses, and `-U` skips sorting. `-f` includes all entries without sorting. `--dirs-first` groups
   directories. Explicit file operands are sorted together before directory
   sections, which are also sorted. `-c` / `-u` select status-change / access
   time for display and `-t`; `--time=mtime|ctime|atime` also works.
+- `-I PATTERN` / `--ignore=PATTERN` leaves out matching names, at every depth with
+  `-R`; repeat it for more patterns. Quote patterns so the shell does not expand
+  them: `lsa -I '*.o' -I node_modules`. Matching is case-sensitive, `*` and `?` do
+  not match a leading dot, and `?` matches one byte. Paths you name are always
+  listed.
 - `-i` / `-s` add inode / allocated-space prefixes without replacing an
   explicitly selected text format. `-h` uses readable sizes (the default),
   `--bytes` uses bytes, and `-k` uses KiB for allocated space and bytes for file
@@ -85,11 +90,15 @@ compatibility or a raw filename protocol for scripts.
 Images, files, folders and links share one ordering: a thumbnail represents its
 entry, and a failed preview never hides a name.
 
-- In a direct Ghostty or Kitty session, or in Rex, listings where at least half
-  the entries are images, or that fit one row, become a thumbnail grid. Other
-  listings show one-row miniatures beside names in the long view. Other
-  multiplexers (tmux, screen, zellij), SSH sessions and unknown terminals use
-  text unless `--protocol=kitty` forces graphics.
+- In a supported terminal, listings where at least half the entries are images,
+  or that fit one row, become a thumbnail grid. Other listings show one-row
+  miniatures beside names in the long view.
+- Supported: Ghostty, Kitty, Rex, WezTerm (20240128 or later), iTerm2 (3.6.7),
+  Konsole (22.04), Warp (March 2025), Rio (0.4.12) and Kaku. lsa recognizes them
+  by environment variables. Multiplexers other than Rex, SSH sessions, terminals
+  inside editors, WSL (unless Ghostty or Kitty) and unknown terminals use text
+  unless `--protocol=kitty` forces graphics. `--no-images` turns images off if a
+  supported terminal has graphics disabled in its settings.
 - Every tile has pixels: a thumbnail, or built-in folder, file, media, link,
   broken-link or error artwork.
 - Formats: PNG, JPEG (with EXIF orientation), GIF (first frame), WebP, BMP, ICO

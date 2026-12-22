@@ -39,6 +39,14 @@ pub fn name(a: &[u8], b: &[u8]) -> Ordering {
     (a.len() - x).cmp(&(b.len() - y)).then_with(|| a.cmp(b))
 }
 
+/// The part after the last dot. A leading dot marks a hidden name, not one.
+pub fn extension(name: &[u8]) -> &[u8] {
+    match name.iter().rposition(|&b| b == b'.') {
+        Some(dot) if dot > 0 => &name[dot + 1..],
+        _ => b"",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -88,6 +96,20 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+    #[test]
+    fn extensions_follow_the_last_dot() {
+        for (name, expected) in [
+            ("photo.JPG", "JPG"),
+            ("archive.tar.gz", "gz"),
+            (".profile", ""),
+            (".config.toml", "toml"),
+            ("Makefile", ""),
+            ("trailing.", ""),
+            ("..", ""),
+        ] {
+            assert_eq!(extension(name.as_bytes()), expected.as_bytes(), "{name}");
         }
     }
 }
