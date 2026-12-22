@@ -45,13 +45,17 @@ terminals (GNOME Terminal, Ptyxis), mintty and Zed, where no Kitty graphics were
 - All eleven [release jobs](https://github.com/yungibly/lsa/actions/runs/50961671352)
   passed on the first attempt: tests on native ARM64/x86-64 macOS and musl Linux,
   Homebrew installs on Apple Silicon, Intel Mac and Linux, and the tap update.
-  The macOS jobs include the video and PDF tests. No test covers files that iCloud
-  has not downloaded.
+  The macOS jobs include the video and PDF tests.
 - Peak memory at 8, 24 and 72 previews is flat to 0.3 MiB on every platform:
   about 27.4 MiB on Apple Silicon and 22-23 MiB elsewhere.
 - The four public archives match `SHA256SUMS` and the formula the release job
   pushed. The public x86-64 Linux binary reports `lsa 0.9.0` and lists correctly.
 - Nothing here shows how images look in a real terminal.
+- Added after the release: a unit test that files iCloud has not downloaded are never
+  read. Only the macOS kernel can mark a file that way, so the test supplies the flag.
+  Its value and when downloads start were checked against Apple's
+  [TN3150](https://developer.apple.com/documentation/technotes/tn3150-getting-ready-for-data-less-files)
+  and XNU source. Not tried with real iCloud files; the user rarely uses iCloud.
 
 ### v0.8.0 user confirmation (2026-12-22)
 

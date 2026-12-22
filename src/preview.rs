@@ -285,18 +285,22 @@ fn decode_external(
     }
 }
 
+/// `st_flags` of a macOS file whose contents are not on this disk (`sys/stat.h`).
+const SF_DATALESS: u32 = 0x4000_0000;
+
 /// Reading a cloud file that is not on this disk would download all of it.
+/// Opening it or reading its metadata does not.
 fn downloaded(meta: &fs::Metadata) -> bool {
     #[cfg(target_os = "macos")]
-    {
-        const SF_DATALESS: u32 = 0x4000_0000; // sys/stat.h
-        std::os::macos::fs::MetadataExt::st_flags(meta) & SF_DATALESS == 0
-    }
+    let flags = std::os::macos::fs::MetadataExt::st_flags(meta);
     #[cfg(not(target_os = "macos"))]
-    {
+    let flags = {
         let _ = meta;
-        true
-    }
+        0
+    };
+    #[cfg(test)]
+    let flags = flags | tests::PRETEND_FLAGS.get();
+    flags & SF_DATALESS == 0
 }
 
 #[cfg(test)]
@@ -883,6 +887,44 @@ mod tests {
     use super::*;
     use image::Rgba;
     use std::io::Cursor;
+    thread_local! {
+        /// Only the macOS kernel can set `SF_DATALESS`, so tests add it here.
+        pub static PRETEND_FLAGS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    #[test]
+    fn files_not_downloaded_are_never_read() {
+        let directory = std::env::temp_dir().join(format!("lsa-dataless-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let off = Cache::new(crate::cache::Location::Off, None);
+        // Contents no decoder accepts: reading them would report a broken file.
+        for name in ["a.png", "a.jpg", "a.heic", "a.pdf", "a.mp4"] {
+            let path = directory.join(name);
+            fs::write(&path, b"not really a picture").unwrap();
+            let load = || load_payload_shared(&path, 40, 40, &off);
+            let reason = |flags| {
+                PRETEND_FLAGS.set(flags);
+                load().err().unwrap().to_string()
+            };
+            const UF_COMPRESSED: u32 = 0x20;
+            assert_eq!(reason(SF_DATALESS), "not downloaded", "{name}");
+            assert_eq!(reason(SF_DATALESS | UF_COMPRESSED), "not downloaded");
+            assert_ne!(reason(UF_COMPRESSED), "not downloaded", "{name}");
+            assert_ne!(reason(0), "not downloaded", "{name}");
+        }
+        // An ordinary icon, not the error tile.
+        let job = Job {
+            path: directory.join("a.png"),
+            width: 40,
+            height: 40,
+        };
+        PRETEND_FLAGS.set(SF_DATALESS);
+        let failure = super::decode(&job, &off).err();
+        PRETEND_FLAGS.set(0);
+        assert!(matches!(failure, Some(Failure::Unavailable)));
+        let failure = super::decode(&job, &off).err();
+        assert!(matches!(failure, Some(Failure::Broken)));
+        fs::remove_dir_all(directory).unwrap();
+    }
     fn decode(
         bytes: &[u8],
         width: u32,

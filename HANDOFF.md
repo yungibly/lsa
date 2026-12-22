@@ -13,8 +13,7 @@ terminals, videos and PDFs, `-X` and `-I`. The [roadmap](ROADMAP.md) lists what 
 implemented and what is still unverified.
 
 It was written and released from a cloud session on Linux, so macOS code
-(`src/poster.rs`, `src/imageio.rs`) has run only in CI, and skipping files that iCloud
-has not downloaded (`src/preview.rs`) is untested. No Homebrew
+(`src/poster.rs`, `src/imageio.rs`) has run only in CI. No Homebrew
 token is needed to release: the tap job reads the repository's `BREWTAP_TOKEN`
 Actions secret. Cloud sessions cannot push tags or edit releases, so the user pushes
 the tag. Steps are in [docs/install.md](docs/install.md).
