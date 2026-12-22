@@ -4,7 +4,7 @@ use crate::{
     display::{escape, write_spaces},
     entry::{Details, Entry, Kind},
     kitty, pool,
-    preview::{self, Previews},
+    preview::{self, Failure, Previews},
     style::Style,
 };
 use std::{
@@ -496,7 +496,7 @@ pub fn write<W: Write>(
                 && term.rows >= 3
                 && term.cols >= metadata_width + 4 + 12
                 && budget.attempts_left > 0
-                && entries.iter().any(Entry::candidate)
+                && entries.iter().any(Entry::previewable)
             {
                 let w = f64::from(term.cell_width) * 3.0;
                 let h = f64::from(term.cell_height);
@@ -510,7 +510,7 @@ pub fn write<W: Write>(
                 let bytes = kitty::byte_len(w, h, 3, 1);
                 attempts.resize(entries.len(), false);
                 for (attempt, entry) in attempts.iter_mut().zip(entries) {
-                    if entry.candidate() && budget.begin(bytes) {
+                    if entry.previewable() && budget.begin(bytes) {
                         budget.placed(bytes);
                         *attempt = true;
                         jobs.push(preview::Job {
@@ -529,7 +529,7 @@ pub fn write<W: Write>(
     let mut write_row = |out: &mut W,
                          row: usize,
                          entry: &Entry,
-                         image: Option<Result<kitty::Payload, ()>>,
+                         image: Option<Result<kitty::Payload, Failure>>,
                          art: &mut Option<&mut preview::Artwork>|
      -> io::Result<()> {
         if image.is_some() {
@@ -580,10 +580,10 @@ pub fn write<W: Write>(
             out.write_all(b" ")?;
         }
         if let Some((w, h)) = mini {
-            if let Some(image) = image {
+            if let Some(image) = image.filter(|i| !matches!(i, Err(Failure::Unavailable))) {
                 match &image {
                     Ok(payload) => payload.write(out, 3, 1)?,
-                    Err(()) => art
+                    Err(_) => art
                         .as_deref_mut()
                         .expect("previews supply artwork")
                         .get(Icon::Error, w, h, style.color)
@@ -643,9 +643,9 @@ pub fn write<W: Write>(
             |job| preview::decode(job, &cache),
             |results| -> io::Result<()> {
                 for (row, entry) in entries.iter().enumerate() {
-                    // Some(Err) marks a failed preview, drawn with shared error art.
+                    // Broken previews get shared error art, unavailable ones an icon.
                     let image = if attempts[row] && !budget.out_of_time() {
-                        let image = budget.take(results, out)?.unwrap_or(Err(()));
+                        let image = budget.take(results, out)?.unwrap_or(Err(Failure::Broken));
                         if budget.out_of_time() {
                             results.stop();
                         }

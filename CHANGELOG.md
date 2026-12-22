@@ -20,6 +20,9 @@ Previews
 - Images appear automatically in WezTerm, iTerm2, Konsole, Warp, Rio and Kaku, in
   versions whose Kitty graphics support covers what lsa sends. Terminals inside
   Neovim, Vim, Emacs and JetBrains IDEs no longer inherit graphics by mistake.
+- Videos and PDFs preview: with system frameworks on macOS (PDF, MP4, MOV, M4V),
+  and from thumbnails your file manager already made on Linux.
+- On macOS, previews no longer download files that exist only in iCloud.
 
 Listings
 

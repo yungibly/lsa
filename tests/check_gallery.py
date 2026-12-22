@@ -2,6 +2,7 @@
 """Larger galleries, adjustable frames, option notices and vector previews."""
 from pathlib import Path
 import fcntl
+import hashlib
 import os
 import pty
 import re
@@ -112,6 +113,79 @@ def check_system_formats(root):
     return 4
 
 
+def desktop_thumbnail(home, path, color, mtime=None):
+    """What a Linux file manager leaves for `path`: a PNG named by its URI's MD5."""
+    uri = path.resolve().as_uri().encode()
+    def chunk(kind, body):
+        return struct.pack('>I', len(body)) + kind + body + struct.pack('>I', zlib.crc32(kind + body))
+    mtime = int(path.stat().st_mtime) if mtime is None else mtime
+    out = home / '.cache/thumbnails/normal' / (hashlib.md5(uri).hexdigest() + '.png')
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', 64, 64, 8, 2, 0, 0, 0))
+                    + chunk(b'tEXt', b'Thumb::URI\0' + uri) + chunk(b'tEXt', b'Thumb::MTime\0%d' % mtime)
+                    + chunk(b'IDAT', zlib.compress((b'\0' + bytes(color) * 64) * 64)) + chunk(b'IEND', b''))
+
+
+def green_pdf():
+    page = b'0.1 0.8 0.1 rg 0 0 200 200 re f'
+    data, offsets = b'%PDF-1.4\n', []
+    for number, body in enumerate([
+            b'<< /Type /Catalog /Pages 2 0 R >>', b'<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+            b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Contents 4 0 R >>',
+            b'<< /Length %d >>\nstream\n%s\nendstream' % (len(page), page)], 1):
+        offsets.append(len(data))
+        data += b'%d 0 obj\n%s\nendobj\n' % (number, body)
+    table = b''.join(b'%010d 00000 n \n' % offset for offset in offsets)
+    return (data + b'xref\n0 5\n0000000000 65535 f \n' + table
+            + b'trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n' % len(data))
+
+
+def check_videos_and_pdfs(root):
+    """Videos and PDFs preview through the system, never choose the layout, and
+    keep their ordinary artwork when the system has no picture."""
+    folder = root / 'documents'; folder.mkdir()
+    home = root / 'desktop-home'; home.mkdir()
+    video, pdf, other = folder / 'a.mp4', folder / 'b.pdf', folder / 'c.mp4'
+    video.write_bytes((ROOT / 'tests/fixtures/short.mp4').read_bytes())
+    pdf.write_bytes(green_pdf())
+    other.write_bytes(b'not a video')
+    for name in ['d.txt', 'e.mp3', 'f.txt']: (folder / name).touch()
+    geometry = dict(cols=122, rows=40, pixels=(976, 680))
+    def listing(*args):
+        return run([*args, folder], environment={'HOME': str(home)}, **geometry)
+    def center(frame):
+        control, raw = frame
+        w, h = int(control[b's']), int(control[b'v'])
+        i = (h // 2 * w + w // 2) * 4
+        return tuple(raw[i:i + 4])
+    linux = sys.platform != 'darwin'
+    if linux:
+        # Without any desktop thumbnails nothing changes, not even a gutter.
+        assert listing() == run([folder], **geometry) and not images(listing())
+        desktop_thumbnail(home, video, (200, 30, 30))
+        desktop_thumbnail(home, pdf, (30, 200, 30))
+        desktop_thumbnail(home, other, (30, 30, 200), mtime=5)  # Out of date.
+    diagnosis = listing('--diagnose')
+    assert b'preview_candidates=0' in diagnosis and b'layout=long' in diagnosis, diagnosis
+    # Long view: two miniatures; the unavailable one keeps its place and name.
+    data = listing()
+    assert len(images(data)) == 2, len(images(data))
+    assert all(plain(data).count(path.name.encode()) == 1 for path in folder.iterdir())
+    tiles = images(listing('--grid'), pixels=True)
+    assert len(tiles) == 6
+    red, green, blue, alpha = center(tiles[1])
+    assert green > 150 and red < 90 and blue < 90 and alpha == 255, center(tiles[1])
+    if linux: assert center(tiles[0]) == (200, 30, 30, 255), center(tiles[0])
+    # A video without a picture looks like any video, not like a broken image.
+    video.write_bytes(b''); os.utime(video, (1, 1))
+    unavailable = images(listing('--grid'), pixels=True)[0][1]
+    broken = images(run(['--grid', ROOT / 'img-test/generated/broken.png'], **geometry), pixels=True)[0][1]
+    assert unavailable == tiles[2][1] and unavailable not in (tiles[0][1], broken)
+    for flags in [['-1'], ['-C'], ['--no-images'], ['--preview-limit=0']]:
+        assert not images(listing(*flags)), flags
+    return 4 + linux
+
+
 def check_decoder_memory(root):
     """Decoding more images must not retain memory per image. Sources over
     4 MiB exposed macOS allocator retention before whole reads were reserved."""
@@ -176,6 +250,7 @@ def main():
         root = Path(temp)
         cases += check_decoder_memory(root)
         cases += check_preview_time(root)
+        cases += check_videos_and_pdfs(root)
         cases += check_system_formats(root)
         source = root / 'source.png'; source.write_bytes(png())
         many = root / 'many'; many.mkdir()

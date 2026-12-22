@@ -76,7 +76,6 @@ pub fn system_decoder(path: &Path) -> bool {
 /// How a file is previewed without a decoder in lsa: a thumbnail the desktop
 /// already made on Linux, a system framework on macOS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum External {
     Pdf,
     Video,
@@ -85,7 +84,6 @@ pub enum External {
 /// Files with such a preview. Kept apart from [`Classification::preview`] so
 /// that videos and PDFs do not count as images when choosing the layout. Only
 /// containers AVFoundation reads qualify on macOS.
-#[allow(dead_code)]
 pub fn external_preview(path: &Path) -> Option<External> {
     let mut buf = [0u8; 8];
     let len = folded_extension(path, &mut buf)?;

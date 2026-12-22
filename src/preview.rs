@@ -1,6 +1,7 @@
 use crate::{
     artwork::Icon,
     cache::{Cache, Key},
+    filetype::External,
     kitty::Payload,
     pool::Results,
 };
@@ -109,6 +110,25 @@ impl Budget {
     }
 }
 
+/// Why an attempted preview has no picture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Failure {
+    /// The image could not be read or decoded.
+    Broken,
+    /// Nothing is wrong with the file: a video or PDF the system has no picture
+    /// of, or a cloud file not on this disk. It keeps its ordinary artwork.
+    Unavailable,
+}
+
+#[derive(Debug)]
+struct Unavailable(&'static str);
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for Unavailable {}
+
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -121,12 +141,15 @@ pub struct Job {
 }
 
 /// Run preview workers for `jobs`, keeping system framework diagnostics out of
-/// the terminal while any job decodes through macOS ImageIO.
+/// the terminal while any job decodes through a macOS framework.
 pub fn decoding<R>(jobs: &[Job], work: impl FnOnce() -> R) -> R {
     #[cfg(target_os = "macos")]
     let _quiet = jobs
         .iter()
-        .any(|job| crate::filetype::system_decoder(&job.path))
+        .any(|job| {
+            crate::filetype::system_decoder(&job.path)
+                || crate::filetype::external_preview(&job.path).is_some()
+        })
         .then(crate::imageio::QuietStderr::new);
     #[cfg(not(target_os = "macos"))]
     let _ = jobs;
@@ -134,9 +157,70 @@ pub fn decoding<R>(jobs: &[Job], work: impl FnOnce() -> R) -> R {
 }
 
 /// Decode and compress a job's thumbnail. Cache hits return the compressed
-/// Kitty payload directly with no re-compression. Failures become error artwork.
-pub fn decode(job: &Job, cache: &Mutex<&mut Cache<'_>>) -> Result<Payload, ()> {
-    load_payload_shared(&job.path, job.width, job.height, cache).map_err(|_| ())
+/// Kitty payload directly with no re-compression.
+pub fn decode(job: &Job, cache: &Mutex<&mut Cache<'_>>) -> Result<Payload, Failure> {
+    load_payload_shared(&job.path, job.width, job.height, cache).map_err(|error| {
+        if error.is::<Unavailable>() {
+            Failure::Unavailable
+        } else {
+            Failure::Broken
+        }
+    })
+}
+
+/// Whether videos and PDFs can have previews at all on this system.
+pub fn externals_available() -> bool {
+    #[cfg(target_os = "macos")]
+    return true;
+    #[cfg(not(target_os = "macos"))]
+    crate::shared_thumbs::available()
+}
+
+/// A picture of a video or PDF: from system frameworks on macOS, elsewhere one
+/// that a file manager already made.
+fn decode_external(
+    kind: External,
+    path: &Path,
+    file: &fs::File,
+    meta: &fs::Metadata,
+    width: u32,
+    height: u32,
+) -> Result<RgbaImage, Unavailable> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = meta;
+        let still = match kind {
+            External::Pdf => crate::poster::pdf(file, width, height),
+            External::Video => crate::poster::video(path, file, width, height),
+        }
+        .map_err(Unavailable)?;
+        let (w, h) = still.dimensions();
+        Ok(canvas_premultiplied(w, h, still.as_raw(), width, height))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (kind, file);
+        let mut thumb = crate::shared_thumbs::find(path, meta, width, height)
+            .ok_or(Unavailable("no desktop thumbnail"))?;
+        let unusable = |_| Unavailable("unusable desktop thumbnail");
+        let len = thumb.metadata().map_err(unusable)?.len();
+        decode_file(&mut thumb, len, width, height, false)
+            .map_err(|_| Unavailable("unusable desktop thumbnail"))
+    }
+}
+
+/// Reading a cloud file that is not on this disk would download all of it.
+fn downloaded(meta: &fs::Metadata) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        const SF_DATALESS: u32 = 0x4000_0000; // sys/stat.h
+        std::os::macos::fs::MetadataExt::st_flags(meta) & SF_DATALESS == 0
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = meta;
+        true
+    }
 }
 
 #[cfg(test)]
@@ -173,7 +257,11 @@ pub fn load_payload_shared(
         .open(path)?;
     let meta = file.metadata()?;
     let system = crate::filetype::system_decoder(path);
-    let limit = if system {
+    let external = crate::filetype::external_preview(path);
+    let limit = if external.is_some() {
+        // Never read whole: videos by index, PDFs with their own limit.
+        u64::MAX
+    } else if system {
         SYSTEM_INPUT_LIMIT
     } else {
         INPUT_LIMIT
@@ -183,7 +271,9 @@ pub fn load_payload_shared(
     }
     // Open/validate the source even on hits: unreadable, replaced, oversized, or
     // special files must not acquire a preview merely because storage is warm.
-    let key = cache().enabled().then(|| Key::new(&meta, width, height));
+    // Elsewhere than on macOS, external previews come from a cache already.
+    let cached = external.is_none() || cfg!(target_os = "macos");
+    let key = (cached && cache().enabled()).then(|| Key::new(&meta, width, height));
     let hit = key.as_ref().and_then(|key| cache().get(key));
     if let (Some(key), Some(payload)) = (&key, hit) {
         if *key != Key::new(&file.metadata()?, width, height) {
@@ -191,7 +281,13 @@ pub fn load_payload_shared(
         }
         return Ok(payload);
     }
-    let image = decode_file(&mut file, meta.len(), width, height, system)?;
+    if !downloaded(&meta) {
+        return Err(Unavailable("not downloaded").into());
+    }
+    let image = match external {
+        Some(kind) => decode_external(kind, path, &file, &meta, width, height)?,
+        None => decode_file(&mut file, meta.len(), width, height, system)?,
+    };
     let payload = Payload::new(image);
     if let Some(key) = key
         && key == Key::new(&file.metadata()?, width, height)

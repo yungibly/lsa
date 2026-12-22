@@ -55,7 +55,9 @@ To use lsa as `ls`, optionally add `alias ls=lsa` to your shell configuration.
 
 PNG, JPEG, GIF, WebP, BMP, ICO and a restricted SVG subset preview on both
 platforms. macOS also uses ImageIO for HEIC/HEIF, AVIF, TIFF, JPEG XL, PSD and
-camera RAW formats. See [formats, options and resource limits](docs/usage.md).
+camera RAW formats, and its own frameworks for PDF, MP4 and MOV. On Linux, videos
+and PDFs show the thumbnail your file manager already made. Thumbnails are cached
+privately, up to 128 MiB. See [formats, options and resource limits](docs/usage.md).
 
 ## Terminal support
 

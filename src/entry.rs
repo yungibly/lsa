@@ -1,7 +1,7 @@
 use crate::{
     cli::{Dereference, Options, Sort, Time},
     display::escape,
-    filetype::{self, Classification},
+    filetype::{self, Category, Classification},
 };
 use std::{
     ffi::{CString, OsStr, OsString},
@@ -225,8 +225,18 @@ impl Entry {
     pub fn candidate(&self) -> bool {
         matches!(self.kind, Kind::File | Kind::Link) && self.class.preview && !self.broken()
     }
+    /// Whether to look for a preview: an image, or a video or PDF the system may
+    /// have a picture of. The latter never make a listing count as a gallery.
+    pub fn previewable(&self) -> bool {
+        self.candidate()
+            || matches!(self.kind, Kind::File | Kind::Link)
+                && matches!(self.class.category, Category::Video | Category::Document)
+                && !self.broken()
+                && filetype::external_preview(Path::new(&self.name)).is_some()
+                && crate::preview::externals_available()
+    }
     pub fn artwork(&self) -> crate::artwork::Icon {
-        use crate::{artwork::Icon, filetype::Category};
+        use crate::artwork::Icon;
         match self.kind {
             Kind::Directory => Icon::Folder,
             Kind::Link if self.broken() => Icon::BrokenLink,

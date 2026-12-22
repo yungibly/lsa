@@ -238,9 +238,10 @@ as do image-disabling flags. A notice explains this. Pipes default to plain
 names, one per line; explicit columns and comma-separated output still apply;
 --grid never sends images to pipes. Unknown terminals, SSH sessions and
 multiplexers other than Rex use text. On macOS, HEIC/HEIF, AVIF, TIFF, JPEG XL,
-PSD and camera RAW previews use the system image decoders. Preview failures are
-quiet and never hide names. Filenames are complete, with terminal controls
-escaped.
+PSD, camera RAW, PDF and MP4/MOV previews use the system decoders. Elsewhere,
+videos and PDFs show the thumbnail your file manager made, if any. Preview
+failures are quiet and never hide names. Filenames are complete, with terminal
+controls escaped.
 
 Exit: 0 success (including closed pipes), 1 listing/output/cache-clear error,
 2 invalid options. See README.md for details and resource limits.

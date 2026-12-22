@@ -13,13 +13,10 @@ use crate::imageio::{self, Owned, Rect, Ref, constant, dictionary, function, ope
 use image::RgbaImage;
 use std::{
     ffi::{CStr, c_char, c_void},
-    fs::{self, File, Metadata},
-    os::{
-        macos::fs::MetadataExt as _,
-        unix::{
-            ffi::OsStrExt,
-            fs::{FileExt, MetadataExt},
-        },
+    fs::{self, File},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{FileExt, MetadataExt},
     },
     path::Path,
     ptr,
@@ -34,11 +31,10 @@ use std::{
 
 const PDF_LIMIT: u64 = crate::preview::SYSTEM_INPUT_LIMIT;
 const DEADLINE: Duration = Duration::from_secs(3);
-const SF_DATALESS: u32 = 0x4000_0000; // sys/stat.h
 
 /// The first page of a PDF, fitted to `width`×`height` over white.
 pub fn pdf(file: &File, width: u32, height: u32) -> Result<RgbaImage, &'static str> {
-    let len = local(file)?.len();
+    let len = file.metadata().map_err(|_| "cannot inspect source")?.len();
     if len > PDF_LIMIT {
         return Err("PDF exceeds the input limit");
     }
@@ -49,7 +45,7 @@ pub fn pdf(file: &File, width: u32, height: u32) -> Result<RgbaImage, &'static s
 /// An upright frame from about one second into a video, or its first frame,
 /// fitted to `width`×`height`. `file` must be the opened source at `path`.
 pub fn video(path: &Path, file: &File, width: u32, height: u32) -> Result<RgbaImage, &'static str> {
-    let source = local(file)?;
+    let source = file.metadata().map_err(|_| "cannot inspect source")?;
     // Only the containers named for this preview reach AVFoundation, whatever
     // the extension says: a playlist, for one, could make it use the network.
     let mut head = [0; 8];
@@ -69,15 +65,6 @@ pub fn video(path: &Path, file: &File, width: u32, height: u32) -> Result<RgbaIm
         return Err("source was replaced");
     }
     within(DEADLINE, &STALLED, move || frame(&path, width, height))
-}
-
-/// Reading a cloud file that is not on this disk would download all of it.
-fn local(file: &File) -> Result<Metadata, &'static str> {
-    let meta = file.metadata().map_err(|_| "cannot inspect source")?;
-    if meta.st_flags() & SF_DATALESS != 0 {
-        return Err("source is not downloaded");
-    }
-    Ok(meta)
 }
 
 static STALLED: AtomicBool = AtomicBool::new(false);

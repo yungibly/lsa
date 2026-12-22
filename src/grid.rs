@@ -4,7 +4,7 @@ use crate::{
     display::{wrap, write_spaces},
     entry::{Details, Entry},
     kitty, pool,
-    preview::{self, Previews},
+    preview::{self, Failure, Previews},
     style::Style,
     terminal::Terminal,
 };
@@ -93,7 +93,7 @@ pub fn write(
             break;
         }
         for entry in row {
-            let attempt = entry.candidate() && budget.begin(bytes);
+            let attempt = entry.previewable() && budget.begin(bytes);
             if attempt {
                 jobs.push(preview::Job {
                     path: entry.path(dir),
@@ -138,6 +138,9 @@ pub fn write(
                                 Some(Ok(payload)) => {
                                     decoded = payload;
                                     &decoded
+                                }
+                                Some(Err(Failure::Unavailable)) => {
+                                    art.get(entry.artwork(), width, height, style.color)
                                 }
                                 _ => art.get(Icon::Error, width, height, style.color),
                             }

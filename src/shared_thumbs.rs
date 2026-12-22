@@ -14,6 +14,7 @@ use std::{
         fs::{FileExt, MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 const SIZES: [(u32, &str); 4] = [
@@ -31,14 +32,27 @@ const TEXT_LIMIT: u32 = 16 * 1024;
 /// An up-to-date thumbnail of `path`, positioned at the start of its PNG data.
 /// `source` must describe the file being previewed (a symlink's target).
 pub fn find(path: &Path, source: &fs::Metadata, width: u32, height: u32) -> Option<File> {
-    let absolute = |name| {
-        env::var_os(name)
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-    };
-    let cache = absolute("XDG_CACHE_HOME").or_else(|| Some(absolute("HOME")?.join(".cache")))?;
-    let root = cache.join("thumbnails");
-    find_in(&root, path, source.mtime(), width.max(height))
+    find_in(root()?, path, source.mtime(), width.max(height))
+}
+
+/// Whether this user has any desktop thumbnails.
+pub fn available() -> bool {
+    root().is_some()
+}
+
+fn root() -> Option<&'static Path> {
+    static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
+    ROOT.get_or_init(|| {
+        let absolute = |name| {
+            env::var_os(name)
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+        };
+        let cache =
+            absolute("XDG_CACHE_HOME").or_else(|| Some(absolute("HOME")?.join(".cache")))?;
+        Some(cache.join("thumbnails")).filter(|root| root.is_dir())
+    })
+    .as_deref()
 }
 
 fn find_in(root: &Path, path: &Path, mtime: i64, pixels: u32) -> Option<File> {

@@ -104,7 +104,15 @@ entry, and a failed preview never hides a name.
 - Formats: PNG, JPEG (with EXIF orientation), GIF (first frame), WebP, BMP, ICO
   and a restricted, self-contained SVG subset. On macOS, HEIC/HEIF, AVIF, TIFF,
   JPEG XL, Photoshop and camera RAW files also preview, using the system's
-  ImageIO decoders (loaded only when previewing). Video frames are not decoded.
+  ImageIO decoders (loaded only when previewing).
+- Videos and PDFs preview in grids and beside names in the long view. On macOS,
+  system frameworks draw a PDF's first page and a frame about one second into MP4,
+  MOV and M4V files. On Linux, lsa shows the thumbnail your file manager already
+  made (freedesktop thumbnails: GNOME Files, Dolphin, Thunar and others) if it is
+  current, and never makes one. Without a picture a file keeps its usual icon.
+  Videos and PDFs do not count as images when lsa chooses a grid.
+- On macOS, files that iCloud has not downloaded keep their icons: previewing
+  them would download them.
 - Up to four decoders work ahead in parallel; output keeps listing order.
 - `--thumbnail-size=1..12` sets grid height in rows (default 3).
 - `--preview-time=SECONDS` limits how long output waits for previews in total
@@ -127,6 +135,7 @@ entry, and a failed preview never hides a name.
 | Decoding | Up to four sources at once, at most eight results ahead of output |
 | Source file | 32 MiB for the Rust decoders; 256 MiB for macOS ImageIO, which reads only what it needs |
 | Decoded image | 16 million pixels at full size, 64 MiB decoder allocations. On macOS, JPEG, HEIF and AVIF decode at reduced resolution up to 64× larger and bigger TIFF/PSD/JPEG XL/RAW use embedded previews; on Linux (and Rust fallback), camera JPEGs with a matching-aspect EXIF thumbnail decode it directly, and other JPEGs up to 268 MP use their 1/8-scale data |
+| Videos and PDFs (macOS) | PDFs up to 256 MiB; videos of any size, read by index. A file that takes over 3 seconds is abandoned and ends such previews for that listing |
 | SVG | 256 KiB, 4,096 XML nodes, 32 levels; no text, external or embedded images, filters, masks, patterns, markers or `use` |
 | Thumbnail | Grid at most 320×240 pixels; long view at most 96×64 |
 | Cache | 128 MiB, about 10,000 typical grid thumbnails |

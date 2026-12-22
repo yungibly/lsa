@@ -83,8 +83,9 @@ symlink policies, and fuller long metadata.
 - **Other terminals.** Kitty graphics now start automatically wherever a terminal
   claims support that covers lsa's commands. Contour qualifies from 0.9; Sixel
   would add foot, Windows Terminal and VS Code.
-- **Video frames.** WebM/MP4 thumbnails remain deferred: they need a codec stack
-  or an external process.
+- **Video and PDF cost on macOS.** AVFoundation's load time and memory for several
+  4K videos at once have not been measured on a Mac. WebM and MKV have no macOS
+  preview. On Linux, files no file manager has seen have none either.
 
 ## Not planned
 
