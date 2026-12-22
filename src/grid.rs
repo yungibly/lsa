@@ -11,7 +11,6 @@ use crate::{
 use std::{
     io::{self, Write},
     path::Path,
-    sync::Mutex,
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -93,7 +92,7 @@ pub fn write(
             break;
         }
         for entry in row {
-            let attempt = entry.previewable() && budget.begin(bytes);
+            let attempt = budget.begin(entry, bytes);
             if attempt {
                 jobs.push(preview::Job {
                     path: entry.path(dir),
@@ -107,12 +106,11 @@ pub fn write(
         drawn += row.len();
     }
     let dir_style = style.for_dir(dir);
-    let cache = Mutex::new(cache);
     preview::decoding(&jobs, || {
         pool::ordered(
             &jobs,
             pool::workers(),
-            |job| preview::decode(job, &cache),
+            |job| preview::decode(job, cache),
             |results| -> io::Result<()> {
                 let mut shown = 0;
                 for (row_index, row) in entries[..drawn].chunks(columns).enumerate() {

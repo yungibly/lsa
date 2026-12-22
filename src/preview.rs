@@ -1,6 +1,7 @@
 use crate::{
     artwork::Icon,
     cache::{Cache, Key},
+    entry::Entry,
     filetype::External,
     kitty::Payload,
     pool::{Next, Results},
@@ -11,7 +12,6 @@ use std::{
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    sync::{Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -28,7 +28,7 @@ pub const PLACEMENT_LIMIT: usize = 4096;
 pub struct Previews<'a, 'cache> {
     pub term: &'a crate::terminal::Terminal,
     pub budget: &'a mut Budget,
-    pub cache: &'a mut Cache<'cache>,
+    pub cache: &'a Cache<'cache>,
     pub art: &'a mut Artwork,
 }
 
@@ -91,6 +91,9 @@ pub fn expired() -> bool {
 
 pub struct Budget {
     pub attempts_left: usize,
+    /// Videos and PDFs count separately: most may turn out to have no picture,
+    /// which must not cost the images around them theirs.
+    pub externals_left: usize,
     pub bytes_left: usize,
     pub placements_left: usize,
     /// How much longer output may wait for previews; `None` is unlimited.
@@ -100,6 +103,7 @@ impl Budget {
     pub fn new(attempts: usize, time: Option<Duration>) -> Self {
         Self {
             attempts_left: attempts,
+            externals_left: attempts,
             bytes_left: OUTPUT_LIMIT,
             placements_left: PLACEMENT_LIMIT,
             time_left: time,
@@ -134,6 +138,7 @@ impl Budget {
                 // Later listings start no previews either, and running decodes
                 // give up instead of holding the prompt.
                 self.attempts_left = 0;
+                self.externals_left = 0;
                 results.stop();
                 deadline::set(Duration::ZERO);
             } else {
@@ -156,13 +161,25 @@ impl Budget {
         self.bytes_left -= bytes;
         self.placements_left -= 1;
     }
-    pub fn begin(&mut self, bytes: usize) -> bool {
-        if self.attempts_left == 0 || !self.can_draw(bytes) {
-            false
+    /// Whether an entry could still have a preview attempted.
+    pub fn allows(&self, entry: &Entry) -> bool {
+        let left = if entry.candidate() {
+            self.attempts_left
         } else {
-            self.attempts_left -= 1;
-            true
+            self.externals_left
+        };
+        left > 0 && entry.previewable()
+    }
+    pub fn begin(&mut self, entry: &Entry, bytes: usize) -> bool {
+        if !self.allows(entry) || !self.can_draw(bytes) {
+            return false;
         }
+        if entry.candidate() {
+            self.attempts_left -= 1;
+        } else {
+            self.externals_left -= 1;
+        }
+        true
     }
 }
 
@@ -215,9 +232,11 @@ pub fn decoding<R>(jobs: &[Job], work: impl FnOnce() -> R) -> R {
 
 /// Decode and compress a job's thumbnail. Cache hits return the compressed
 /// Kitty payload directly with no re-compression.
-pub fn decode(job: &Job, cache: &Mutex<&mut Cache<'_>>) -> Result<Payload, Failure> {
+pub fn decode(job: &Job, cache: &Cache<'_>) -> Result<Payload, Failure> {
     load_payload_shared(&job.path, job.width, job.height, cache).map_err(|error| {
-        if error.is::<Unavailable>() || expired() {
+        // A video that cannot be read has always looked like any other.
+        let external = crate::filetype::external_preview(&job.path).is_some();
+        if external || error.is::<Unavailable>() || expired() {
             Failure::Unavailable
         } else {
             Failure::Broken
@@ -285,21 +304,18 @@ pub fn load(
     path: &Path,
     width: u32,
     height: u32,
-    cache: &mut Cache<'_>,
+    cache: &Cache<'_>,
 ) -> Result<RgbaImage, Box<dyn std::error::Error>> {
-    let payload = load_payload_shared(path, width, height, &Mutex::new(cache))?;
+    let payload = load_payload_shared(path, width, height, cache)?;
     Ok(payload.to_rgba()?)
 }
 
-/// As [`load`], for workers sharing one invocation cache. The lock covers only
-/// cache lookups and insertions, never source reads, decoding, or compression.
 pub fn load_payload_shared(
     path: &Path,
     width: u32,
     height: u32,
-    cache: &Mutex<&mut Cache<'_>>,
+    cache: &Cache<'_>,
 ) -> Result<Payload, Box<dyn std::error::Error>> {
-    let cache = || cache.lock().unwrap_or_else(PoisonError::into_inner);
     if width == 0 || height == 0 || width > 320 || height > 240 {
         return Err(invalid("invalid thumbnail size").into());
     }
@@ -330,8 +346,8 @@ pub fn load_payload_shared(
     // special files must not acquire a preview merely because storage is warm.
     // Elsewhere than on macOS, external previews come from a cache already.
     let cached = external.is_none() || cfg!(target_os = "macos");
-    let key = (cached && cache().enabled()).then(|| Key::new(&meta, width, height));
-    let hit = key.as_ref().and_then(|key| cache().get(key));
+    let key = (cached && cache.enabled()).then(|| Key::new(&meta, width, height));
+    let hit = key.as_ref().and_then(|key| cache.get(key));
     if let (Some(key), Some(payload)) = (&key, hit) {
         if *key != Key::new(&file.metadata()?, width, height) {
             return Err(invalid("source changed during cache lookup").into());
@@ -353,7 +369,7 @@ pub fn load_payload_shared(
     if let Some(key) = key
         && key == Key::new(&file.metadata()?, width, height)
     {
-        cache().put(&key, &payload);
+        cache.put(&key, &payload);
     }
     Ok(payload)
 }
@@ -979,13 +995,14 @@ mod tests {
     }
     #[test]
     fn attempts_include_failures_and_output_is_bounded() {
+        let image = Entry::new("a.png", crate::entry::Kind::File);
         let mut b = Budget::new(2, None);
-        assert!(b.begin(100));
-        assert!(b.begin(100));
-        assert!(!b.begin(100));
+        assert!(b.begin(&image, 100));
+        assert!(b.begin(&image, 100));
+        assert!(!b.begin(&image, 100));
         let mut b = Budget::new(10, None);
         b.bytes_left = 99;
-        assert!(!b.begin(100));
+        assert!(!b.begin(&image, 100));
         assert_eq!(b.attempts_left, 10);
         let mut b = Budget::new(4096, None);
         for _ in 0..PLACEMENT_LIMIT {
@@ -1025,8 +1042,8 @@ mod tests {
         RgbaImage::from_pixel(30, 20, Rgba([200, 30, 30, 255]))
             .save_with_format(&path, image::ImageFormat::Png)
             .unwrap();
-        let mut cache = Cache::new(crate::cache::Location::Off);
-        let image = load(&path, 30, 20, &mut cache);
+        let cache = Cache::new(crate::cache::Location::Off);
+        let image = load(&path, 30, 20, &cache);
         std::fs::remove_file(&path).unwrap();
         assert_eq!(image.unwrap().get_pixel(15, 10), &Rgba([200, 30, 30, 255]));
     }

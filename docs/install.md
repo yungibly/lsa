@@ -31,7 +31,7 @@ the ImageIO framework that ships with the system. Archives include help, usage a
 compiler/target information.
 
 Run `lsa --clear-cache` before removing the binary to delete cached thumbnails (add
-`--cache-dir=PATH` for a cache you moved); nothing else is left behind.
+`--cache-dir=PATH` for a cache you moved). Its directory stays, with an empty lock file.
 Releases do not yet include developer signing or notarization.
 
 ## Local builds and packages

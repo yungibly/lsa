@@ -184,7 +184,18 @@ def check_videos_and_pdfs(root):
     assert unavailable == tiles[2][1] and unavailable not in (tiles[0][1], broken)
     for flags in [['-1'], ['-C'], ['--no-images'], ['--preview-limit=0']]:
         assert not images(listing(*flags)), flags
-    return 4 + linux
+    # Videos and PDFs never use up the previews of the images around them.
+    crowd = root / 'crowd'; crowd.mkdir()
+    for i in range(20): (crowd / f'a{i:02}.mp4').write_bytes(b'not a video')
+    for i in range(3): (crowd / f'b{i}.png').symlink_to(ROOT / 'img-test/generated/many/image-00.png')
+    data = run(['--preview-limit=3', crowd], environment={'HOME': str(home)}, **geometry)
+    assert len(images(data)) == 3, len(images(data))
+    # A link to something else keeps its ordinary look, as it did before.
+    odd = root / 'odd'; odd.mkdir()
+    os.mkfifo(odd / 'pipe'); (odd / 'x.mp4').symlink_to('pipe'); (odd / 'y.mp4').symlink_to('/dev/null')
+    tiles = images(run(['--grid', '-I', 'pipe', odd], environment={'HOME': str(home)}, **geometry), pixels=True)
+    assert len(tiles) == 2 and broken not in [pixels for _, pixels in tiles]
+    return 6 + linux
 
 
 def check_decoder_memory(root):

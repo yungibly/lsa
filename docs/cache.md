@@ -12,7 +12,7 @@ replace them or you run `lsa --clear-cache`. Use `--no-cache` to leave none.
 - By default storage is `lsa/lsa-thumbnails-v5/` under `$XDG_CACHE_HOME` if that
   is an absolute path (on macOS too), else `~/.cache` on Linux or
   `~/Library/Caches` on macOS.
-- The default is skipped, silently, without a usable HOME or when that directory
+- The default is skipped, silently, without an existing HOME or when that directory
   (or its nearest existing parent) belongs to another user. `sudo` often keeps the
   caller's HOME, and must not leave root-owned files there.
 - `--cache-dir=PATH` (or `--cache-dir PATH`) uses `PATH/lsa-thumbnails-v5/` instead.
@@ -32,8 +32,12 @@ replace them or you run `lsa --clear-cache`. Use `--no-cache` to leave none.
   and exhausted attempt/byte budgets do not initialize or access the cache.
 
 The cache object is invocation-local and shared across operands and decode
-workers. Workers take a process-local lock only around lookups and insertions,
-never while reading sources or decoding; `flock` serializes writing processes.
+workers. Lookups run in parallel without a lock. Insertions take a process-local
+lock, never held while reading sources or decoding; `flock` serializes writing
+processes. After 250 ms spent on insertions and on lookups that found nothing, an
+invocation stops using storage, so a slow home directory delays a listing by about
+that much and fills the cache over several listings. Hits are not counted: they
+replace decoding, which usually reads more from the same disk.
 Two workers decoding the same source identity at once can both miss before the
 first write lands (bounded by the lookahead window); warm listings are exact.
 Storage opens
@@ -75,19 +79,21 @@ assumes trustworthy filesystem metadata; there is no source-content hash.
 
 ## Storage and concurrency
 
-Each shard holds at most 1 MiB of records. An insertion lists only its own shard
+Each shard holds at most 1 MiB of records, counted in whole 4 KiB blocks as they
+occupy the disk: thousands of 1.5 KB miniatures would otherwise take several times
+the limit, and slow every insertion. An insertion lists only its own shard
 and, if the new record would exceed the limit, deletes that shard's oldest records
 until it fits. There is no index, whole-cache scan, access-time update, or
 background cleaner, and hits write nothing. Eviction is therefore by insertion
 age, not last use.
 
 The bound is bytes, not a record count: 128 shards plus one staging file, at most
-**134,525,013 bytes** (128.3 MiB). Typical grid thumbnails compress to about 12 KB,
-so that is on the order of 10,000 of them. v4 had 256 fixed slots, and a directory
+**134,529,024 bytes** (128.3 MiB) and 32,768 records. Typical grid thumbnails
+compress to about 12 KB, so that is on the order of 9,000 of them. v4 had 256 fixed slots, and a directory
 of 256 images never fully hit because its own entries evicted each other.
-This bounds file contents in the current namespace, not filesystem block/metadata
-overhead (records occupy whole blocks), externally supplied files, or the sum of
-independently selected cache directories.
+This bounds records in the current namespace, not directories and other filesystem
+metadata, externally supplied files, or the sum of independently selected cache
+directories.
 
 The namespace is v5 because the layout changed and 1/8-scale JPEG decoding changed
 pixels. The record magic also names the platform (`LSATHM5M` on macOS, `LSATHM05`
@@ -100,8 +106,10 @@ Reads take no lock: records are published by rename and never modified, so an op
 one stays complete even if it is evicted meanwhile. Insertion and clear take a
 nonblocking exclusive lock on a permanent lock inode. It never covers decoding or
 terminal output, and a busy write is skipped immediately. Serialization bounds
-staging to one file. Processes need to honor local Unix `flock` semantics; network
-filesystem behavior is unverified. Filesystem calls themselves have no timeout.
+staging to one file. Processes need to honor Unix `flock` semantics; the lock is
+opened for writing where possible because NFS requires that, but network filesystems
+are otherwise unverified. Filesystem calls themselves have no timeout. Nothing is
+written past a process file size limit (`ulimit -f`), which would end lsa.
 
 Writers remove stale staging, create it exclusively, write a complete record,
 and rename it atomically into its shard. Failed writes attempt staging cleanup;

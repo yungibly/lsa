@@ -118,7 +118,8 @@ entry, and a failed preview never hides a name.
 - `--preview-time=SECONDS` limits how long output waits for previews in total
   (default 2; `none` waits for all of them). When time is up, unfinished pictures
   in the current row become ordinary icons and remaining names continue as text.
-  `--preview-limit=0..4096` sets attempts across all paths (default 256).
+  `--preview-limit=0..4096` sets attempts across all paths (default 256), and as
+  many again for videos and PDFs.
 - Tall galleries print into scrollback. Once a budget is spent, remaining names
   continue as compact text.
 - Thumbnails are cached in `~/.cache/lsa` (`~/Library/Caches/lsa` on macOS, or
@@ -129,7 +130,7 @@ entry, and a failed preview never hides a name.
 
 | Resource | Bound |
 | --- | --- |
-| Preview attempts | 256 by default, 4,096 at most; failures and cache hits count |
+| Preview attempts | 256 images by default, 4,096 at most; failures and cache hits count. Videos and PDFs have an equal, separate allowance |
 | Preview time | 2 seconds of waiting by default, across all paths; running decodes then stop |
 | Image commands | 128 MiB (counted uncompressed) and 4,096 placements per invocation |
 | Decoding | Up to four sources at once, at most eight results ahead of output |
@@ -138,7 +139,7 @@ entry, and a failed preview never hides a name.
 | Videos and PDFs (macOS) | PDFs up to 256 MiB; videos of any size, read by index. A file that takes over 3 seconds is abandoned and ends such previews for that listing |
 | SVG | 256 KiB, 4,096 XML nodes, 32 levels; no text, external or embedded images, filters, masks, patterns, markers or `use` |
 | Thumbnail | Grid at most 320×240 pixels; long view at most 96×64 |
-| Cache | 128 MiB, about 10,000 typical grid thumbnails |
+| Cache | 128 MiB of disk blocks, about 9,000 typical grid thumbnails or 32,000 long-view ones. At most a quarter second per listing goes to storing and to lookups that find nothing |
 
 Exit codes: 0 success (including closed pipes), 1 listing, output or cache-clear
 error, 2 invalid options.

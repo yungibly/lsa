@@ -99,7 +99,8 @@ fn known_graphics(var: impl Fn(&str) -> Option<String>) -> bool {
     if ["xterm-ghostty", "xterm-kitty", "xterm-rex"].contains(&term.as_str()) {
         return true;
     }
-    let inherited = ["INSIDE_EMACS", "TERMINAL_EMULATOR"]
+    // xterm also claims plain TERM values but leaves TERM_PROGRAM as it was.
+    let inherited = ["INSIDE_EMACS", "TERMINAL_EMULATOR", "XTERM_VERSION"]
         .iter()
         .any(|key| var(key).is_some());
     // Alacritty, foot and others inherit TERM_PROGRAM but set their own TERM.
@@ -130,8 +131,12 @@ fn known_graphics(var: impl Fn(&str) -> Option<String>) -> bool {
         "iTerm.app" => since([3, 6, 7]),
         "WarpTerminal" => since([0, 2025, 3]),
         "rio" => since([0, 4, 12]),
-        // Konsole sets no TERM_PROGRAM; another terminal started from it does.
-        "" => var("KONSOLE_VERSION").is_some_and(|v| numbers(&v)[0] >= 22_04_00),
+        // Konsole sets no TERM_PROGRAM. Neither do GNOME Terminal and others
+        // built on VTE, which may have been started from it.
+        "" => {
+            var("VTE_VERSION").is_none()
+                && var("KONSOLE_VERSION").is_some_and(|v| numbers(&v)[0] >= 22_04_00)
+        }
         _ => false,
     }
 }
@@ -205,6 +210,7 @@ mod tests {
             "TERM=xterm-kitty",
             "TERM=xterm-rex TERM_PROGRAM=other",
             "TERM=xterm-ghostty INSIDE_EMACS=30.1,ghostel",
+            "TERM=xterm-ghostty XTERM_VERSION=XTerm(390)",
             "TERM=xterm-ghostty TERM_PROGRAM=ghostty WSL_DISTRO_NAME=Debian",
             "TERM=xterm-256color TERM_PROGRAM=WezTerm TERM_PROGRAM_VERSION=20240203-110809-5046fc22",
             "TERM=wezterm TERM_PROGRAM=WezTerm TERM_PROGRAM_VERSION=20240128-202157-1e552d76",
@@ -236,6 +242,9 @@ mod tests {
             // Started from a supporting terminal, but not one.
             "TERM=alacritty TERM_PROGRAM=WezTerm TERM_PROGRAM_VERSION=20240203-110809-5046fc22",
             "TERM=foot KONSOLE_VERSION=251201",
+            "TERM=xterm XTERM_VERSION=XTerm(390) KONSOLE_VERSION=251201",
+            "TERM=xterm-256color VTE_VERSION=7600 KONSOLE_VERSION=251201",
+            "TERM=xterm-256color XTERM_VERSION=XTerm(390) TERM_PROGRAM=WezTerm TERM_PROGRAM_VERSION=20240203-110809-5046fc22",
             "TERM=xterm-256color TERM_PROGRAM=vscode KONSOLE_VERSION=251201",
             "TERM=xterm-256color TERM_PROGRAM=ghostty NVIM=/run/user/1000/nvim.1.0",
             "TERM=xterm-ghostty TERM_PROGRAM=ghostty VIM_TERMINAL=901",

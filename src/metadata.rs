@@ -13,7 +13,6 @@ use std::{
     io::{self, Write},
     os::fd::AsRawFd,
     path::Path,
-    sync::Mutex,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -483,7 +482,7 @@ pub fn write<W: Write>(
     let mut mini = None;
     let mut jobs = Vec::new();
     let mut attempts = Vec::new();
-    let mut none = crate::cache::Cache::new(crate::cache::Location::Off);
+    let none = crate::cache::Cache::new(crate::cache::Location::Off);
     let mut unlimited = preview::Budget::new(0, None);
     let (cache, mut art, budget) = match previews {
         Some(Previews {
@@ -495,8 +494,7 @@ pub fn write<W: Write>(
             if term.kitty
                 && term.rows >= 3
                 && term.cols >= metadata_width + 4 + 12
-                && budget.attempts_left > 0
-                && entries.iter().any(Entry::previewable)
+                && entries.iter().any(|entry| budget.allows(entry))
             {
                 let w = f64::from(term.cell_width) * 3.0;
                 let h = f64::from(term.cell_height);
@@ -510,7 +508,7 @@ pub fn write<W: Write>(
                 let bytes = kitty::byte_len(w, h, 3, 1);
                 attempts.resize(entries.len(), false);
                 for (attempt, entry) in attempts.iter_mut().zip(entries) {
-                    if entry.previewable() && budget.begin(bytes) {
+                    if budget.begin(entry, bytes) {
                         budget.placed(bytes);
                         *attempt = true;
                         jobs.push(preview::Job {
@@ -524,7 +522,7 @@ pub fn write<W: Write>(
             }
             (cache, Some(art), budget)
         }
-        None => (&mut none, None, &mut unlimited),
+        None => (&none, None, &mut unlimited),
     };
     let mut write_row = |out: &mut W,
                          row: usize,
@@ -635,12 +633,11 @@ pub fn write<W: Write>(
         }
         return Ok(());
     }
-    let cache = Mutex::new(cache);
     preview::decoding(&jobs, || {
         pool::ordered(
             &jobs,
             pool::workers(),
-            |job| preview::decode(job, &cache),
+            |job| preview::decode(job, cache),
             |results| -> io::Result<()> {
                 for (row, entry) in entries.iter().enumerate() {
                     // Broken previews get shared error art, unavailable ones an icon.

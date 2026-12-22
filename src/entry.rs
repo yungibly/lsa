@@ -437,9 +437,6 @@ pub fn operand(path: &Path, opts: &Options, classify: bool) -> Listing {
     result
 }
 
-/// Read one directory. `-L` resolves links before layout selection so a linked
-/// directory is both represented and traversed as a directory. Other policies
-/// retain link identity inside listings. Plain names need no per-file stats.
 /// Whether a shell pattern leaves this name out. As in a shell, wildcards do not
 /// match a leading dot.
 fn ignored(patterns: &[CString], name: &OsStr, buffer: &mut Vec<u8>) -> bool {
@@ -455,6 +452,9 @@ fn ignored(patterns: &[CString], name: &OsStr, buffer: &mut Vec<u8>) -> bool {
     })
 }
 
+/// Read one directory. `-L` resolves links before layout selection so a linked
+/// directory is both represented and traversed as a directory. Other policies
+/// retain link identity inside listings. Plain names need no per-file stats.
 pub fn read_directory(path: &Path, dirfd: Option<File>, opts: &Options, classify: bool) -> Listing {
     let mut result = Listing {
         dir: path.into(),
@@ -704,7 +704,7 @@ pub fn sort(entries: &mut [Entry], details: &[Details], opts: &Options) {
                 .map(|m| (m.modified, m.modified_nsec))
                 .cmp(&a.details(details).map(|m| (m.modified, m.modified_nsec))),
             Sort::Extension => {
-                let [a, b] = [a, b].map(|e| crate::sort::extension(e.name.as_encoded_bytes()));
+                let [a, b] = [a, b].map(|e| crate::sort::extension(&e.name));
                 crate::sort::name(a, b)
             }
         };

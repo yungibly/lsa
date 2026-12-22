@@ -11,6 +11,11 @@ use std::{
         unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
+    sync::{
+        Mutex, OnceLock, PoisonError,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 // Bump BOTH for changes to the record, source limits, decoder, orientation,
@@ -26,14 +31,20 @@ const MAGIC: &[u8; 8] = if cfg!(target_os = "macos") {
 /// limit, so an insertion only ever inspects one small directory.
 const SHARDS: usize = 128;
 const SHARD_LIMIT: u64 = 1 << 20;
+/// Records count as the whole blocks they occupy. Thousands of one-kilobyte
+/// miniatures would otherwise take several times the limit on disk.
+const BLOCK: u64 = 4096;
 const KEY_LEN: usize = 80;
 // Header: 80-byte key + 1-byte encoding flags (0=raw RGBA, 1=zlib o=z) + 4-byte CRC32.
 const HEADER_LEN: usize = KEY_LEN + 1 + 4;
 const RECORD_LIMIT: u64 = (HEADER_LEN + 320 * 240 * 4) as u64;
 /// All shards plus the one staging file.
-pub const STORAGE_LIMIT: u64 = SHARDS as u64 * SHARD_LIMIT + RECORD_LIMIT;
+pub const STORAGE_LIMIT: u64 = SHARDS as u64 * SHARD_LIMIT + RECORD_LIMIT.next_multiple_of(BLOCK);
 const STAGING: &CStr = c"staging.tmp";
 const LOCK: &CStr = c"lock";
+/// How long one invocation spends on lookups that find nothing and on writes
+/// before it stops using storage: a slow home directory must not cost previews.
+const OVERHEAD_LIMIT: Duration = Duration::from_millis(250);
 const FLAG_RAW: u8 = 0;
 const FLAG_ZLIB: u8 = 1;
 
@@ -47,8 +58,9 @@ pub enum Location<'a> {
 }
 
 /// `$XDG_CACHE_HOME/lsa`, or the platform's cache directory under `$HOME`.
-/// None when neither is usable, or belongs to someone else: `sudo` often keeps
-/// the caller's HOME, and must not leave root-owned files there.
+/// None when neither is usable, HOME does not exist, or the place belongs to
+/// someone else: `sudo` often keeps the caller's HOME, and must not leave
+/// root-owned files there.
 pub fn default_directory() -> Option<PathBuf> {
     default_directory_from(env::var_os("XDG_CACHE_HOME"), env::var_os("HOME"))
 }
@@ -56,7 +68,7 @@ pub fn default_directory() -> Option<PathBuf> {
 fn default_directory_from(xdg: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
     let absolute = |value: Option<OsString>| value.map(PathBuf::from).filter(|p| p.is_absolute());
     let base = absolute(xdg).or_else(|| {
-        absolute(home).map(|home| {
+        absolute(home).filter(|home| home.is_dir()).map(|home| {
             home.join(if cfg!(target_os = "macos") {
                 "Library/Caches"
             } else {
@@ -117,7 +129,7 @@ impl Key {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Stats {
     pub hits: usize,
     pub misses: usize,
@@ -125,73 +137,102 @@ pub struct Stats {
     pub errors: usize,
 }
 
+/// One invocation's view of storage, shared by its decode workers.
 pub struct Cache<'a> {
     location: Location<'a>,
-    // Remember failed initialization: inaccessible storage costs one attempt.
-    store: Option<io::Result<Store>>,
-    pub stats: Stats,
+    /// Opened once, by the first lookup; None without a place to go. Failure is
+    /// remembered: inaccessible storage costs one attempt.
+    store: OnceLock<Option<io::Result<Store>>>,
+    /// Insertions share one staging file. Lookups need no lock.
+    writing: Mutex<()>,
+    /// Nanoseconds counted against `OVERHEAD_LIMIT`.
+    overhead: AtomicU64,
+    hits: AtomicUsize,
+    misses: AtomicUsize,
+    writes: AtomicUsize,
+    errors: AtomicUsize,
 }
 
 impl<'a> Cache<'a> {
     pub fn new(location: Location<'a>) -> Self {
         Self {
             location,
-            store: None,
-            stats: Stats::default(),
+            store: OnceLock::new(),
+            writing: Mutex::new(()),
+            overhead: AtomicU64::new(0),
+            hits: AtomicUsize::new(0),
+            misses: AtomicUsize::new(0),
+            writes: AtomicUsize::new(0),
+            errors: AtomicUsize::new(0),
         }
     }
 
+    pub fn stats(&self) -> Stats {
+        let count = |counter: &AtomicUsize| counter.load(Ordering::Relaxed);
+        Stats {
+            hits: count(&self.hits),
+            misses: count(&self.misses),
+            writes: count(&self.writes),
+            errors: count(&self.errors),
+        }
+    }
+
+    /// Whether to look thumbnails up and store new ones.
     pub fn enabled(&self) -> bool {
         self.location != Location::Off
+            && self.overhead.load(Ordering::Relaxed) < OVERHEAD_LIMIT.as_nanos() as u64
     }
 
-    /// Open storage once; None when caching is off or has no place to go.
-    fn store(&mut self) -> Option<&io::Result<Store>> {
-        if self.store.is_none() {
-            let default;
-            let path = match self.location {
-                Location::Off => return None,
-                Location::At(path) => path,
-                Location::Default => match default_directory() {
-                    Some(path) => {
-                        default = path;
-                        &default
-                    }
-                    None => {
-                        self.location = Location::Off;
-                        return None;
-                    }
-                },
-            };
-            self.store = Some(Store::open(path, true));
-        }
-        self.store.as_ref()
+    fn spent(&self, start: Instant) {
+        let nanos = start.elapsed().as_nanos() as u64;
+        self.overhead.fetch_add(nanos, Ordering::Relaxed);
     }
 
-    pub fn get(&mut self, key: &Key) -> Option<Payload> {
+    fn store(&self) -> Option<&io::Result<Store>> {
+        self.store
+            .get_or_init(|| match self.location {
+                Location::Off => None,
+                Location::At(path) => Some(Store::open(path, true)),
+                Location::Default => default_directory().map(|path| Store::open(&path, true)),
+            })
+            .as_ref()
+    }
+
+    pub fn get(&self, key: &Key) -> Option<Payload> {
+        let start = Instant::now();
         let result = match self.store()? {
             Ok(store) => store.get(key),
             Err(_) => Err(invalid("cache unavailable")),
         };
         match result {
             Ok(Some(payload)) => {
-                self.stats.hits += 1;
+                self.hits.fetch_add(1, Ordering::Relaxed);
                 Some(payload)
             }
             other => {
-                self.stats.misses += 1;
-                self.stats.errors += usize::from(other.is_err());
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                self.errors
+                    .fetch_add(usize::from(other.is_err()), Ordering::Relaxed);
+                self.spent(start);
                 None
             }
         }
     }
 
-    pub fn put(&mut self, key: &Key, payload: &Payload) {
-        if let Some(Ok(store)) = &self.store {
-            match store.put(key, payload) {
-                Ok(()) => self.stats.writes += 1,
-                Err(_) => self.stats.errors += 1,
+    pub fn put(&self, key: &Key, payload: &Payload) {
+        if let Some(Some(Ok(store))) = self.store.get() {
+            let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+            // Time may have run out while waiting for another worker's write.
+            if !self.enabled() || crate::preview::expired() {
+                return;
             }
+            let start = Instant::now();
+            let counter = match store.put(key, payload) {
+                Ok(()) => &self.writes,
+                Err(_) => &self.errors,
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
+            self.spent(start);
         }
     }
 }
@@ -230,19 +271,18 @@ impl Store {
             ));
         }
         // Keep this inode permanently: unlinking a lock can split concurrent users.
-        // Read-only open permits warm hits from a read-only cache.
-        let lock = match open_at(&directory, LOCK, libc::O_RDONLY) {
-            Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
-                match open_at(
-                    &directory,
-                    LOCK,
-                    libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
-                ) {
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                        open_at(&directory, LOCK, libc::O_RDONLY)?
-                    }
-                    result => result?,
-                }
+        // NFS grants an exclusive lock only to a writable descriptor, while
+        // read-only storage can still serve hits.
+        let flags = libc::O_RDWR | if create { libc::O_CREAT } else { 0 };
+        let lock = match open_at(&directory, LOCK, flags) {
+            Err(e)
+                if [
+                    io::ErrorKind::PermissionDenied,
+                    io::ErrorKind::ReadOnlyFilesystem,
+                ]
+                .contains(&e.kind()) =>
+            {
+                open_at(&directory, LOCK, libc::O_RDONLY)?
             }
             result => result?,
         };
@@ -317,6 +357,10 @@ impl Store {
         record.push(flags);
         record.extend_from_slice(&checksum(key, flags, data).to_le_bytes());
         record.extend_from_slice(data);
+        // Writing past this limit (`ulimit -f`) would end lsa with a signal.
+        if record.len() as u64 > file_size_limit() {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
         // Never wait for another invocation; hold the lock only for bounded cache
         // I/O, not source reads, decoding, or terminal output.
         let _guard = self.acquire()?;
@@ -371,6 +415,18 @@ impl Store {
     }
 }
 
+fn file_size_limit() -> u64 {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit only writes to the struct it is given.
+    match unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit) } {
+        0 => limit.rlim_cur,
+        _ => u64::MAX,
+    }
+}
+
 struct Guard<'a>(&'a File);
 impl Drop for Guard<'_> {
     fn drop(&mut self) {
@@ -387,11 +443,11 @@ fn open_shard(directory: &File, name: &CStr) -> io::Result<File> {
     open_at(directory, name, libc::O_RDONLY | libc::O_DIRECTORY)
 }
 
-/// Remove a shard's oldest records until `incoming` more bytes fit. The record
+/// Remove a shard's oldest records until one of `incoming` bytes fits. The record
 /// being replaced does not count.
 fn make_room(shard: &File, replacing: &CStr, incoming: u64) -> io::Result<()> {
     let mut records = Vec::new();
-    let mut total = incoming;
+    let mut total = incoming.next_multiple_of(BLOCK);
     for name in record_names(shard)? {
         if name.as_c_str() == replacing {
             continue;
@@ -409,7 +465,9 @@ fn make_room(shard: &File, replacing: &CStr, incoming: u64) -> io::Result<()> {
         {
             // SAFETY: fstatat succeeded and filled the buffer.
             let st = unsafe { st.assume_init() };
-            let size = u64::try_from(st.st_size).unwrap_or(0);
+            let size = u64::try_from(st.st_size)
+                .unwrap_or(0)
+                .next_multiple_of(BLOCK);
             total += size;
             records.push((st.st_mtime, st.st_mtime_nsec, name, size));
         }
@@ -456,8 +514,9 @@ fn record_names(shard: &File) -> io::Result<Vec<CString>> {
             return Ok(names);
         }
         // SAFETY: d_name is NUL-terminated within the returned entry.
-        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
-        if name.count_bytes() == 16 && name.to_bytes().iter().all(u8::is_ascii_hexdigit) {
+        let (name, kind) = unsafe { (CStr::from_ptr((*entry).d_name.as_ptr()), (*entry).d_type) };
+        let hash = |b: &u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+        if kind != libc::DT_DIR && name.count_bytes() == 16 && name.to_bytes().iter().all(hash) {
             names.push(name.to_owned());
         }
     }
@@ -586,14 +645,15 @@ mod tests {
         let f = Fixture::new();
         let source = f.source("source.bmp", 255);
         let cache_path = f.0.join("cache");
-        let mut cache = Cache::new(Location::At(&cache_path));
-        let original = preview::load(&source, 32, 24, &mut cache).unwrap();
+        let cache = Cache::new(Location::At(&cache_path));
+        let original = preview::load(&source, 32, 24, &cache).unwrap();
+        assert_eq!(preview::load(&source, 32, 24, &cache).unwrap(), original);
         assert_eq!(
-            preview::load(&source, 32, 24, &mut cache).unwrap(),
-            original
-        );
-        assert_eq!(
-            (cache.stats.hits, cache.stats.misses, cache.stats.writes),
+            (
+                cache.stats().hits,
+                cache.stats().misses,
+                cache.stats().writes
+            ),
             (1, 1, 1)
         );
         // Same inode/size/mtime, different ctime: restoring mtime cannot hide edits.
@@ -610,41 +670,36 @@ mod tests {
             (before.ino(), before.len(), before.modified().unwrap()),
             (after.ino(), after.len(), after.modified().unwrap())
         );
-        assert_ne!(
-            preview::load(&source, 32, 24, &mut cache).unwrap(),
-            original
-        );
+        assert_ne!(preview::load(&source, 32, 24, &cache).unwrap(), original);
         let replacement = f.source("replacement.bmp", 50);
         File::open(&replacement)
             .unwrap()
             .set_times(fs::FileTimes::new().set_modified(before.modified().unwrap()))
             .unwrap();
         fs::rename(replacement, &source).unwrap();
-        let replaced = preview::load(&source, 32, 24, &mut cache).unwrap();
+        let replaced = preview::load(&source, 32, 24, &cache).unwrap();
         assert_eq!(replaced.get_pixel(16, 12)[0], 50);
         let link = f.0.join("link.bmp");
         symlink(&source, &link).unwrap();
-        assert_eq!(preview::load(&link, 32, 24, &mut cache).unwrap(), replaced);
-        assert_eq!(cache.stats.hits, 2);
+        assert_eq!(preview::load(&link, 32, 24, &cache).unwrap(), replaced);
+        assert_eq!(cache.stats().hits, 2);
         let other = f.source("other.bmp", 0);
         fs::remove_file(&link).unwrap();
         symlink(other, &link).unwrap();
-        assert_ne!(preview::load(&link, 32, 24, &mut cache).unwrap(), replaced);
+        assert_ne!(preview::load(&link, 32, 24, &cache).unwrap(), replaced);
         assert_eq!(
-            preview::load(&source, 10, 12, &mut cache)
-                .unwrap()
-                .dimensions(),
+            preview::load(&source, 10, 12, &cache).unwrap().dimensions(),
             (10, 12)
         );
-        assert_eq!(cache.stats.misses, 5);
+        assert_eq!(cache.stats().misses, 5);
     }
 
     #[test]
     fn corruption_truncation_oversize_and_old_version_recover() {
         let f = Fixture::new();
         let source = f.source("source.png", 255);
-        let mut cache = Cache::new(Location::At(&f.0));
-        let expected = preview::load(&source, 32, 24, &mut cache).unwrap();
+        let cache = Cache::new(Location::At(&f.0));
+        let expected = preview::load(&source, 32, 24, &cache).unwrap();
         let key = Key::new(&fs::metadata(source.clone()).unwrap(), 32, 24);
         for damage in 0..5 {
             let record = record_path(&f.0, &key);
@@ -657,20 +712,18 @@ mod tests {
                 _ => bytes.resize(HEADER_LEN + 320 * 240 * 4 + 1, 0),
             }
             fs::write(&record, bytes).unwrap();
-            assert_eq!(
-                preview::load(&source, 32, 24, &mut cache).unwrap(),
-                expected
-            );
-            assert_eq!(
-                preview::load(&source, 32, 24, &mut cache).unwrap(),
-                expected
-            );
+            assert_eq!(preview::load(&source, 32, 24, &cache).unwrap(), expected);
+            assert_eq!(preview::load(&source, 32, 24, &cache).unwrap(), expected);
         }
         assert_eq!(
-            (cache.stats.misses, cache.stats.writes, cache.stats.hits),
+            (
+                cache.stats().misses,
+                cache.stats().writes,
+                cache.stats().hits
+            ),
             (6, 6, 5)
         );
-        assert_eq!(cache.stats.errors, 4);
+        assert_eq!(cache.stats().errors, 4);
     }
 
     fn numbered(base: &Key, i: u64) -> Key {
@@ -685,7 +738,7 @@ mod tests {
             .map(Result::unwrap)
             .filter(|e| e.file_type().unwrap().is_dir())
             .flat_map(|e| fs::read_dir(e.path()).unwrap())
-            .map(|e| e.unwrap().metadata().unwrap().len())
+            .map(|e| e.unwrap().metadata().unwrap().len().next_multiple_of(BLOCK))
             .sum()
     }
 
@@ -707,7 +760,10 @@ mod tests {
         let lock_inode = fs::metadata(namespace.join("lock")).unwrap().ino();
         fs::write(namespace.join("staging.tmp"), b"interrupted write").unwrap();
         fs::write(namespace.join("keep-me"), b"unrelated").unwrap();
+        // Nothing lsa could have written, though two look like records.
         fs::write(namespace.join("00/keep-me-too"), b"unrelated").unwrap();
+        fs::write(namespace.join("00/ABCDEFABCDEF0123"), b"unrelated").unwrap();
+        fs::create_dir(namespace.join("00/0123456789abcdef")).unwrap();
         clear(&f.0).unwrap();
         let mut left: Vec<_> = fs::read_dir(&namespace)
             .unwrap()
@@ -715,7 +771,7 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, ["00", "keep-me", "lock"]);
-        assert_eq!(fs::read_dir(namespace.join("00")).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(namespace.join("00")).unwrap().count(), 3);
         assert_eq!(
             fs::metadata(namespace.join("lock")).unwrap().ino(),
             lock_inode
@@ -766,6 +822,38 @@ mod tests {
     }
 
     #[test]
+    fn small_records_count_as_whole_blocks() {
+        let f = Fixture::new();
+        let source = f.source("source.png", 255);
+        let base = Key::new(&fs::metadata(source).unwrap(), 32, 24);
+        let store = Store::open(&f.0, true).unwrap();
+        let payload = Payload::new(RgbaImage::from_pixel(32, 24, Rgba([1, 2, 3, 255])));
+        let shard = base.names().0;
+        let directory = f.0.join(NAMESPACE).join(shard.to_str().unwrap());
+        fs::create_dir(&directory).unwrap();
+        let fits = (SHARD_LIMIT / BLOCK) as usize;
+        for i in 0..fits + 10 {
+            fs::write(directory.join(format!("{i:016x}")), b"small").unwrap();
+        }
+        store.put(&base, &payload).unwrap();
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), fits);
+        assert_eq!(store.get(&base).unwrap(), Some(payload));
+    }
+
+    #[test]
+    fn slow_storage_is_given_up_without_losing_previews() {
+        let f = Fixture::new();
+        let source = f.source("source.png", 255);
+        let cache = Cache::new(Location::At(&f.0));
+        let expected = preview::load(&source, 32, 24, &cache).unwrap();
+        cache.spent(Instant::now() - OVERHEAD_LIMIT);
+        let before = cache.stats();
+        assert_eq!(preview::load(&source, 32, 24, &cache).unwrap(), expected);
+        assert!(preview::load(&source, 16, 12, &cache).is_ok());
+        assert_eq!(cache.stats(), before);
+    }
+
+    #[test]
     fn names_only_locate_records() {
         let f = Fixture::new();
         let source = f.source("source.png", 255);
@@ -810,6 +898,8 @@ mod tests {
             assert_eq!(find(None, Some(ignored.as_ref())), None);
         }
         assert!(!home.join(".cache").exists() && !xdg.exists());
+        // A missing HOME is a sign of an account without one, not a wish.
+        assert_eq!(find(None, Some(&f.0.join("nonexistent"))), None);
         // Another user's directory is never used: under sudo, HOME may still
         // name the caller's.
         if unsafe { libc::geteuid() } == 0 {
@@ -827,20 +917,24 @@ mod tests {
         let source = f.source("source.png", 255);
         let store = Store::open(&f.0, true).unwrap();
         let held = store.acquire().unwrap();
-        let mut cache = Cache::new(Location::At(&f.0));
-        assert!(preview::load(&source, 32, 24, &mut cache).is_ok());
+        let cache = Cache::new(Location::At(&f.0));
+        assert!(preview::load(&source, 32, 24, &cache).is_ok());
         assert_eq!(
-            (cache.stats.hits, cache.stats.writes, cache.stats.errors),
+            (
+                cache.stats().hits,
+                cache.stats().writes,
+                cache.stats().errors
+            ),
             (0, 0, 1)
         );
         assert_eq!(clear(&f.0).unwrap_err().kind(), io::ErrorKind::WouldBlock);
         drop(held);
-        assert!(preview::load(&source, 32, 24, &mut cache).is_ok());
-        assert_eq!(cache.stats.writes, 1);
+        assert!(preview::load(&source, 32, 24, &cache).is_ok());
+        assert_eq!(cache.stats().writes, 1);
         // Hits take no lock, so another invocation's writes never cost one.
         let held = store.acquire().unwrap();
-        assert!(preview::load(&source, 32, 24, &mut cache).is_ok());
-        assert_eq!((cache.stats.hits, cache.stats.errors), (1, 1));
+        assert!(preview::load(&source, 32, 24, &cache).is_ok());
+        assert_eq!((cache.stats().hits, cache.stats().errors), (1, 1));
         drop(held);
         clear(&f.0).unwrap();
     }
@@ -853,8 +947,8 @@ mod tests {
         }
         let f = Fixture::new();
         let source = f.source("source.png", 255);
-        let mut cache = Cache::new(Location::At(&f.0));
-        let expected = preview::load(&source, 32, 24, &mut cache).unwrap();
+        let cache = Cache::new(Location::At(&f.0));
+        let expected = preview::load(&source, 32, 24, &cache).unwrap();
         let key = Key::new(&fs::metadata(&source).unwrap(), 32, 24);
         let shard = record_path(&f.0, &key).parent().unwrap().to_owned();
         let directories = [f.0.join(NAMESPACE), shard];
@@ -864,51 +958,49 @@ mod tests {
             }
         };
         set_mode(0o500);
-        let mut cache = Cache::new(Location::At(&f.0));
-        let hit = preview::load(&source, 32, 24, &mut cache);
-        let miss = preview::load(&source, 16, 12, &mut cache);
+        let cache = Cache::new(Location::At(&f.0));
+        let hit = preview::load(&source, 32, 24, &cache);
+        let miss = preview::load(&source, 16, 12, &cache);
         let clear_result = clear(&f.0);
         set_mode(0o700);
         assert_eq!(hit.unwrap(), expected);
         assert!(miss.is_ok() && clear_result.is_err());
         assert_eq!(
-            (cache.stats.hits, cache.stats.misses, cache.stats.writes),
+            (
+                cache.stats().hits,
+                cache.stats().misses,
+                cache.stats().writes
+            ),
             (1, 1, 0)
         );
-        assert!(cache.stats.errors > 0);
+        assert!(cache.stats().errors > 0);
         // Source permissions are still enforced even with a warm record.
         fs::set_permissions(&source, fs::Permissions::from_mode(0o000)).unwrap();
-        let result = preview::load(&source, 32, 24, &mut cache);
+        let result = preview::load(&source, 32, 24, &cache);
         fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(result.is_err());
-        assert_eq!(cache.stats.hits, 1);
+        assert_eq!(cache.stats().hits, 1);
     }
 
     #[test]
     fn unavailable_storage_and_symlinks_never_redirect_writes_or_clear() {
         let f = Fixture::new();
         let source = f.source("source.png", 255);
-        let mut disabled = Cache::new(Location::Off);
-        let expected = preview::load(&source, 32, 24, &mut disabled).unwrap();
+        let disabled = Cache::new(Location::Off);
+        let expected = preview::load(&source, 32, 24, &disabled).unwrap();
         let unavailable = f.0.join("not-a-directory");
         fs::write(&unavailable, b"preserve").unwrap();
-        let mut cache = Cache::new(Location::At(&unavailable));
-        assert_eq!(
-            preview::load(&source, 32, 24, &mut cache).unwrap(),
-            expected
-        );
-        assert_eq!(cache.stats.errors, 1);
+        let cache = Cache::new(Location::At(&unavailable));
+        assert_eq!(preview::load(&source, 32, 24, &cache).unwrap(), expected);
+        assert_eq!(cache.stats().errors, 1);
         assert_eq!(fs::read(&unavailable).unwrap(), b"preserve");
-        let mut cache = Cache::new(Location::At(&f.0));
-        preview::load(&source, 32, 24, &mut cache).unwrap();
+        let cache = Cache::new(Location::At(&f.0));
+        preview::load(&source, 32, 24, &cache).unwrap();
         let key = Key::new(&fs::metadata(&source).unwrap(), 32, 24);
         let record = record_path(&f.0, &key);
         fs::remove_file(&record).unwrap();
         symlink(&unavailable, &record).unwrap();
-        assert_eq!(
-            preview::load(&source, 32, 24, &mut cache).unwrap(),
-            expected
-        );
+        assert_eq!(preview::load(&source, 32, 24, &cache).unwrap(), expected);
         assert!(
             !fs::symlink_metadata(&record)
                 .unwrap()
@@ -919,12 +1011,9 @@ mod tests {
         let redirected = f.0.join("redirected");
         fs::create_dir(&redirected).unwrap();
         symlink(f.0.join(NAMESPACE), redirected.join(NAMESPACE)).unwrap();
-        let mut cache = Cache::new(Location::At(&redirected));
-        assert_eq!(
-            preview::load(&source, 32, 24, &mut cache).unwrap(),
-            expected
-        );
-        assert_eq!(cache.stats.writes, 0);
+        let cache = Cache::new(Location::At(&redirected));
+        assert_eq!(preview::load(&source, 32, 24, &cache).unwrap(), expected);
+        assert_eq!(cache.stats().writes, 0);
         assert!(clear(&redirected).is_err());
         assert!(record.exists());
         let missing = f.0.join("missing");

@@ -1,4 +1,4 @@
-use std::cmp::Ordering;
+use std::{cmp::Ordering, ffi::OsStr, path::Path};
 
 /// Natural order without allocation or integer parsing. ASCII case folds for
 /// familiar source names; other UTF-8 and invalid bytes retain byte order.
@@ -40,7 +40,12 @@ pub fn name(a: &[u8], b: &[u8]) -> Ordering {
 }
 
 /// The part after the last dot. A leading dot marks a hidden name, not one.
-pub fn extension(name: &[u8]) -> &[u8] {
+/// Operands may be paths, whose directories do not count.
+pub fn extension(name: &OsStr) -> &[u8] {
+    let name = Path::new(name)
+        .file_name()
+        .unwrap_or(name)
+        .as_encoded_bytes();
     match name.iter().rposition(|&b| b == b'.') {
         Some(dot) if dot > 0 => &name[dot + 1..],
         _ => b"",
@@ -108,8 +113,11 @@ mod tests {
             ("Makefile", ""),
             ("trailing.", ""),
             ("..", ""),
+            ("site.d/Makefile", ""),
+            ("site.d/a.c", "c"),
+            ("site.d/", "d"),
         ] {
-            assert_eq!(extension(name.as_bytes()), expected.as_bytes(), "{name}");
+            assert_eq!(extension(name.as_ref()), expected.as_bytes(), "{name}");
         }
     }
 }

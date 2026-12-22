@@ -154,7 +154,7 @@ fn run<W: Write>(opts: &cli::Options, out: &mut W) -> io::Result<u8> {
     let mut failed = false;
     let mut printed = false;
     let mut budget = preview::Budget::new(opts.preview_limit, opts.preview_time);
-    let mut cache = cache::Cache::new(opts.cache_location());
+    let cache = cache::Cache::new(opts.cache_location());
     let mut art = preview::Artwork::default();
     let mut owners = metadata::FormatCache::default();
     let mut explained = opts.layout_notice().is_some();
@@ -217,7 +217,7 @@ fn run<W: Write>(opts: &cli::Options, out: &mut W) -> io::Result<u8> {
                 preview::Previews {
                     term: &term,
                     budget: &mut budget,
-                    cache: &mut cache,
+                    cache: &cache,
                     art: &mut art,
                 },
             ),
@@ -239,7 +239,7 @@ fn run<W: Write>(opts: &cli::Options, out: &mut W) -> io::Result<u8> {
                 Some(preview::Previews {
                     term: &term,
                     budget: &mut budget,
-                    cache: &mut cache,
+                    cache: &cache,
                     art: &mut art,
                 }),
             ),
@@ -379,7 +379,7 @@ fn run<W: Write>(opts: &cli::Options, out: &mut W) -> io::Result<u8> {
     }
     if opts.cache_stats {
         out.flush()?;
-        let stats = &cache.stats;
+        let stats = cache.stats();
         let _ = writeln!(
             io::stderr().lock(),
             "lsa: cache: {} hits, {} misses, {} writes, {} errors",
