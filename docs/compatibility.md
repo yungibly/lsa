@@ -249,6 +249,8 @@ Application measurements are in
   trials each at 8, 24 and 96 previews plateaued around 50 MiB in both versions.
   These local samples do not reproduce the hosted VM's native allocator state.
   The failed ARM job was retried without changing code or the memory threshold.
+  Explained on 2026-12-22: the check read resident size, which counts freed blocks
+  that malloc keeps; memory in use does not grow. See v0.9.0 in the benchmarks.
 - The unchanged retry passed. All eleven release jobs completed successfully,
   including four platform archives, Homebrew installs on Apple Silicon, Intel
   Mac and Linux, and the automatic tap update.

@@ -38,6 +38,20 @@ its own entries kept evicting) against v5. "Cold" fills an empty cache. Medians 
 | 256 × 12 MP JPEGs (743 MB) | v0.8.0 | 6,457 ms | 6,289 ms | 2,423 ms |
 | | v0.9.0 | 1,406 ms | 1,401 ms | 32.7 ms |
 
+Peak memory while drawing 5 MB JPEGs in a grid, on GitHub's macOS 15.8 runners
+(range over five runs each). "Resident" is `ru_maxrss`; "footprint" is what the system
+charges to the process, without blocks already freed that it may take back.
+
+| Images | Apple silicon, resident | Apple silicon, footprint | Intel, resident | Intel, footprint |
+| ---: | ---: | ---: | ---: | ---: |
+| 8 | 36-49 MiB | 22-29 MiB | 39-40 MiB | 23-26 MiB |
+| 72 | 69-93 MiB | 22-25 MiB | 40-41 MiB | 23-26 MiB |
+| 288 | 77-101 MiB | 23-26 MiB | 40-41 MiB | 23-36 MiB |
+
+So lsa keeps nothing per image; malloc keeps a limited number of freed blocks. The
+gallery check now measures footprint. On Linux, 32 photos of 12 MP peak at 21 MiB,
+against 146-150 MiB in v0.8.0, because no photo is decoded at full size.
+
 With `strace` delaying each cache system call by 1 to 10 ms, 130 small PNGs all still
 preview within 0.6 s in v0.9.0 (0.1 s without the cache).
 

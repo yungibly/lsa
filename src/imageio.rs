@@ -46,6 +46,8 @@ const INTERPOLATION_HIGH: i32 = 3;
 
 #[allow(clippy::type_complexity)]
 pub(crate) struct Api {
+    pool_push: unsafe extern "C" fn() -> *mut c_void,
+    pool_pop: unsafe extern "C" fn(*mut c_void),
     release: unsafe extern "C" fn(Ref),
     dictionary_create: unsafe extern "C" fn(Ref, *const Ref, *const Ref, isize, Ref, Ref) -> Ref,
     dictionary_get_value: unsafe extern "C" fn(Ref, Ref) -> Ref,
@@ -120,6 +122,7 @@ unsafe fn load() -> Option<Api> {
         let cf = open(c"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")?;
         let cg = open(c"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")?;
         let io = open(c"/System/Library/Frameworks/ImageIO.framework/ImageIO")?;
+        let objc = open(c"/usr/lib/libobjc.A.dylib")?;
         let release: unsafe extern "C" fn(Ref) = function(cf, c"CFRelease")?;
         let dictionary_create: unsafe extern "C" fn(
             Ref,
@@ -157,6 +160,8 @@ unsafe fn load() -> Option<Api> {
             return None;
         }
         Some(Api {
+            pool_push: function(objc, c"objc_autoreleasePoolPush")?,
+            pool_pop: function(objc, c"objc_autoreleasePoolPop")?,
             release,
             dictionary_create,
             dictionary_get_value: function(cf, c"CFDictionaryGetValue")?,
@@ -229,6 +234,20 @@ impl Drop for QuietStderr {
                 libc::close(saved);
             }
         }
+    }
+}
+
+/// Frees on drop what frameworks autoreleased on this thread since `new`. A
+/// thread without a run loop otherwise keeps all of it until the thread ends.
+pub(crate) struct Pool<'a>(&'a Api, *mut c_void);
+impl<'a> Pool<'a> {
+    pub fn new(api: &'a Api) -> Self {
+        Self(api, unsafe { (api.pool_push)() })
+    }
+}
+impl Drop for Pool<'_> {
+    fn drop(&mut self) {
+        unsafe { (self.0.pool_pop)(self.1) }
     }
 }
 
@@ -455,6 +474,8 @@ pub fn thumbnail(
     pixel_limit: u64,
 ) -> Result<RgbaImage, &'static str> {
     let api = api().ok_or("ImageIO unavailable")?;
+    // Workers decode many images on one thread.
+    let _pool = Pool::new(api);
     let provider = provider(api, file, len)?;
     unsafe {
         let source = Owned::new(

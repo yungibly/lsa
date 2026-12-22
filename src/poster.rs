@@ -9,7 +9,7 @@
 //! `imageio::QuietStderr` because both frameworks print diagnostics, and
 //! composite the result with `canvas_premultiplied`, as for ImageIO. Videos
 //! have no size limit: AVFoundation reads the index and the samples it needs.
-use crate::imageio::{self, Owned, Rect, Ref, constant, dictionary, function, open};
+use crate::imageio::{self, Owned, Pool, Rect, Ref, constant, dictionary, function, open};
 use image::RgbaImage;
 use std::{
     ffi::{CStr, c_char, c_void},
@@ -263,8 +263,6 @@ struct Video {
     generator: Ref,
     reference_restrictions: Ref,
     url_create: unsafe extern "C" fn(Ref, *const u8, isize, u8) -> Ref,
-    pool_push: unsafe extern "C" fn() -> *mut c_void,
-    pool_pop: unsafe extern "C" fn(*mut c_void),
     asset_with_url: Method<unsafe extern "C" fn(Ref, Ref, Ref, Ref) -> Ref>,
     generator_with_asset: Method<unsafe extern "C" fn(Ref, Ref, Ref) -> Ref>,
     set_applies_transform: Method<unsafe extern "C" fn(Ref, Ref, bool)>,
@@ -311,8 +309,6 @@ unsafe fn load_video() -> Option<Video> {
             generator: get_class(c"AVAssetImageGenerator".as_ptr()),
             reference_restrictions: constant(av, c"AVURLAssetReferenceRestrictionsKey")?,
             url_create: function(cf, c"CFURLCreateFromFileSystemRepresentation")?,
-            pool_push: function(objc, c"objc_autoreleasePoolPush")?,
-            pool_pop: function(objc, c"objc_autoreleasePoolPop")?,
             asset_with_url: method(objc, register, c"URLAssetWithURL:options:")?,
             generator_with_asset: method(objc, register, c"assetImageGeneratorWithAsset:")?,
             set_applies_transform: method(objc, register, c"setAppliesPreferredTrackTransform:")?,
@@ -332,25 +328,11 @@ unsafe fn load_video() -> Option<Video> {
     }
 }
 
-/// Releases on drop what AVFoundation autoreleased since `new`; the preview
-/// threads have no run loop to do it.
-struct Pool(&'static Video, *mut c_void);
-impl Pool {
-    fn new(video: &'static Video) -> Self {
-        Self(video, unsafe { (video.pool_push)() })
-    }
-}
-impl Drop for Pool {
-    fn drop(&mut self) {
-        unsafe { (self.0.pool_pop)(self.1) }
-    }
-}
-
 fn frame(path: &Path, width: u32, height: u32) -> Result<RgbaImage, &'static str> {
     let api = imageio::api().ok_or("CoreGraphics unavailable")?;
     let av = video_api().ok_or("AVFoundation unavailable")?;
     unsafe {
-        let _pool = Pool::new(av);
+        let _pool = Pool::new(api);
         let path = path.as_os_str().as_bytes();
         let url = Owned::new(
             api,

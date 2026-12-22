@@ -13,7 +13,8 @@ Previews
 
 - Large JPEGs preview about 4.5 times faster on Linux: thumbnails come from the
   JPEG's own 1/8-scale data instead of decoding every pixel. Photos above 16 MP
-  without an embedded thumbnail now preview instead of showing an error tile.
+  without an embedded thumbnail now preview instead of showing an error tile, and
+  a gallery of 12 MP photos needs 21 MiB of memory instead of 150 MiB.
 - `--preview-time=SECONDS|none` limits how long a listing waits for previews
   (default 2 seconds in total). Remaining names follow as text, and unfinished
   decodes stop instead of holding the prompt.

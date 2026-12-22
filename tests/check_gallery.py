@@ -20,17 +20,24 @@ from check_thumbnails import replay
 
 
 def peak_memory(args):
-    """Peak resident memory of one PTY listing, and its placement count."""
+    """Peak memory used by one PTY listing, and its placement count.
+
+    Not `ru_maxrss`: on macOS that includes blocks lsa has freed but the system
+    has not needed yet, which looked like memory kept for every image. On Linux it
+    starts at the size of the process that forked, which is this one."""
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 122, 976, 680))
     env = os.environ.copy()
     for name in ['TMUX', 'STY', 'ZELLIJ', 'SSH_CONNECTION', 'SSH_CLIENT', 'SSH_TTY']:
         env.pop(name, None)
     env.update(TERM='xterm-ghostty', TERM_PROGRAM='ghostty', HOME='', XDG_CACHE_HOME='')
-    child = subprocess.Popen([str(BIN), '--preview-time=none', *map(str, args)], env=env, stdin=subprocess.DEVNULL,
-                             stdout=slave, stderr=subprocess.DEVNULL)
+    macos = sys.platform == 'darwin'
+    # malloc's footprint varies by several MiB with how many freed blocks it keeps.
+    launcher = ['/usr/bin/time', '-l', '/usr/bin/env', 'MallocSpaceEfficient=1'] if macos else []
+    child = subprocess.Popen([*launcher, str(BIN), '--preview-time=none', *map(str, args)], env=env,
+                             stdin=subprocess.DEVNULL, stdout=slave, stderr=subprocess.PIPE)
     os.close(slave)
-    data = bytearray()
+    data, peak = bytearray(), 0
     try:
         while True:
             if not select.select([master], [], [], 15)[0]:
@@ -42,12 +49,17 @@ def peak_memory(args):
             if not chunk:
                 break
             data.extend(chunk)
-        _, status, usage = os.wait4(child.pid, 0)
+            if not macos:
+                status = Path(f'/proc/{child.pid}/status').read_text()
+                if found := re.search(r'VmHWM:\s+(\d+) kB', status):  # Gone once it exits.
+                    peak = max(peak, int(found[1]) * 1024)
+        report = child.communicate()[1].decode()
     finally:
         os.close(master)
-    assert os.waitstatus_to_exitcode(status) == 0
-    # ru_maxrss is bytes on macOS and KiB on Linux.
-    return usage.ru_maxrss * (1 if sys.platform == 'darwin' else 1024), data.count(b'\x1b_Ga=T')
+    assert child.returncode == 0, report
+    if macos:
+        peak = int(re.search(r'(\d+)\s+peak memory footprint', report)[1])
+    return peak, data.count(b'\x1b_Ga=T')
 
 
 def check_system_formats(root):
@@ -207,7 +219,7 @@ def check_decoder_memory(root):
     subprocess.run([str(fixture), str(source), '2000', '1400'], check=True)
     assert source.stat().st_size > 4 * 1024 * 1024
     photos = root / 'noise'; photos.mkdir()
-    for i in range(24): (photos / f'noise-{i:02}.jpg').symlink_to(source)
+    for i in range(72): (photos / f'noise-{i:02}.jpg').symlink_to(source)
     def median_memory(flags, expected):
         samples = []
         for _ in range(3):
@@ -216,9 +228,12 @@ def check_decoder_memory(root):
             samples.append(rss)
         return sorted(samples)[1]
 
-    few = median_memory(['--grid', '--preview-limit=8', photos], 10)  # Five tiles per row: 8 previews, artwork ends row two.
-    many = median_memory(['--grid', '--preview-limit=24', photos], 24)
-    assert many - few < 24 * 1024 * 1024, (few, many)
+    # Five tiles per row; artwork completes the last one.
+    first, few, many = [median_memory(['--grid', f'--preview-limit={limit}', photos], placed)
+                        for limit, placed in [(8, 10), (24, 25), (72, 72)]]
+    print('Peak memory at 8, 24 and 72 previews: '
+          + ', '.join(f'{peak / 2**20:.1f} MiB' for peak in (first, few, many)))
+    assert many - few < 4 * 1024 * 1024, (few, many)
     return 1
 
 
