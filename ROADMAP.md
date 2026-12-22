@@ -1,14 +1,13 @@
 # Roadmap
 
-Updated 2026-12-22 for the unreleased work after v0.8.0.
+Updated 2026-12-22 for v0.9.0.
 lsa prints into scrollback, returns to the shell and keeps one mixed ordering
 with complete names. History lives in the [changelog](CHANGELOG.md); evidence in
 [compatibility](docs/compatibility.md) and [measurements](benchmarks/README.md).
 
 ## Status
 
-Implemented after v0.8.0 and not yet released; see the changelog's Unreleased
-section:
+v0.9.0 ([changelog](CHANGELOG.md)) adds:
 
 - **Fast large JPEGs on Linux.** `src/jpeg.rs` builds thumbnails from 1/8-scale DC
   data, and photos above 16 MP preview without an EXIF thumbnail.
@@ -21,22 +20,19 @@ section:
   Linux.
 - **`-X` and `-I PATTERN`.**
 
-Checked on x86-64 Linux by Rust tests, headless PTY/CLI scenarios and measurements.
-macOS-only code (PDF and video drawing, iCloud placeholders, `~/Library/Caches`)
-needs the macOS CI jobs and then a real Mac.
+Checked by Rust tests, headless PTY/CLI scenarios and measurements on x86-64 Linux,
+and by CI on all four platforms. Nothing in it has been looked at in a real terminal
+yet, and the macOS-only parts have run only in CI.
 
-[v0.8.0](https://github.com/yungibly/lsa/releases/tag/v0.8.0) is the latest release.
-The user reported its visual checks as all good on 2026-12-22, without recording
-which items, terminals or versions.
+The user reported v0.8.0's visual checks as all good on 2026-12-22, without
+recording which items, terminals or versions.
 
 ## Next
 
-1. **Release** the work above from a local session; steps are in
-   [HANDOFF](HANDOFF.md).
-2. **Try it on a Mac**: a folder with MP4/MOV/PDF files (time the first and second
+1. **Try it on a Mac**: a folder with MP4/MOV/PDF files (time the first and second
    listing), an iCloud folder with files not downloaded, and photo folders twice
    to feel the default cache.
-3. **Look at the new terminals** when one is at hand, and record version, geometry
+2. **Look at the new terminals** when one is at hand, and record version, geometry
    and transport in [compatibility](docs/compatibility.md). Konsole, Warp and Kaku
    have the least outside evidence. Turn off any that draw badly.
 

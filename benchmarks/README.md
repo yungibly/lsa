@@ -9,21 +9,37 @@ binary hashes. Fixtures and fresh reports stay under the ignored
 `benchmarks/local/`; committed reports are copied explicitly. None of these
 measure terminal rendering time or terminal image memory.
 
-## Unreleased — 2026-12-22
+## v0.9.0 — 2026-12-22
 
 Cloud x86-64 Linux VM (4 vCPUs), glibc release builds, medians of 2-7
 interleaved runs, 122×40 PTY with 8×17-pixel cells drained without a renderer,
 OS caches warm, thumbnail cache off, `--preview-time=none`. Synthetic 4:2:0
 JPEGs without EXIF thumbnails; galleries are symlinks to one photo.
 
-| Case | v0.8.0 | After | Notes |
+| Case | v0.8.0 | v0.9.0 | Notes |
 | --- | ---: | ---: | --- |
-| One 12 MP JPEG | 101.6 ms | 26.5 ms | |
-| One 12 MP progressive JPEG | 217.4 ms | 10.3 ms | first scan only |
-| One 24 MP JPEG | error tile | 45.7 ms | above the full decoder's 16 MP limit |
-| 64 × 12 MP, grid | 1,630 ms (6.2 s CPU) | 358 ms (1.4 s CPU) | 4.6× faster |
-| 256 × 12 MP, grid | 6,372 ms (24.7 s CPU) | 1,398 ms (5.4 s CPU) | fits the default 2 s limit |
-| 64 × 12 MP, `--thumbnail-size=12` | 1,696 ms | 428 ms | |
+| One 12 MP JPEG | 107.2 ms | 26.3 ms | |
+| One 12 MP progressive JPEG | 220.6 ms | 11.1 ms | DC scans only |
+| One 24 MP JPEG | error tile | 46.6 ms | above the full decoder's 16 MP limit |
+| 64 × 12 MP, grid | 1,711 ms (6.5 s CPU) | 375 ms (1.4 s CPU) | 4.6× faster |
+| 256 × 12 MP, grid | 6,724 ms (26.0 s CPU) | 1,454 ms (5.6 s CPU) | fits the default 2 s limit |
+| 64 × 12 MP, `--thumbnail-size=12` | 1,742 ms | 409 ms | |
+
+Thumbnail cache, same machine: 256 distinct files in a grid, v4 (256 slots, which
+its own entries kept evicting) against v5. "Cold" fills an empty cache. Medians of
+3-5 runs, except single v4 runs for the photos.
+
+| Files | Version | No cache | Cold | Warm |
+| --- | --- | ---: | ---: | ---: |
+| 256 icons (1.1 MB) | v0.8.0 | 54.4 ms | 64.5 ms | 46.2 ms |
+| | v0.9.0 | 52.8 ms | 61.1 ms | 25.9 ms |
+| 256 small PNGs (55 MB) | v0.8.0 | 132.2 ms | 140.6 ms | 83.2 ms |
+| | v0.9.0 | 126.5 ms | 151.0 ms | 40.0 ms |
+| 256 × 12 MP JPEGs (743 MB) | v0.8.0 | 6,457 ms | 6,289 ms | 2,423 ms |
+| | v0.9.0 | 1,406 ms | 1,401 ms | 32.7 ms |
+
+With `strace` delaying each cache system call by 1 to 10 ms, 130 small PNGs all still
+preview within 0.6 s in v0.9.0 (0.1 s without the cache).
 
 ## v0.8.0 — 2026-12-18
 

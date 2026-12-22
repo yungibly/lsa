@@ -4,7 +4,10 @@ User-facing changes per release. The release workflow publishes each version's
 section as its GitHub release notes. Measurements and their conditions are in
 [benchmarks/README.md](benchmarks/README.md).
 
-## Unreleased
+## v0.9.0 — 2026-12-22
+
+**Photo folders open quickly, and stay quick.** Previews are cached by default,
+large JPEGs decode faster, and more terminals show images.
 
 Previews
 
@@ -12,7 +15,8 @@ Previews
   JPEG's own 1/8-scale data instead of decoding every pixel. Photos above 16 MP
   without an embedded thumbnail now preview instead of showing an error tile.
 - `--preview-time=SECONDS|none` limits how long a listing waits for previews
-  (default 2 seconds in total). Remaining names follow as text.
+  (default 2 seconds in total). Remaining names follow as text, and unfinished
+  decodes stop instead of holding the prompt.
 - Thumbnails are now cached by default in `~/.cache/lsa` (`~/Library/Caches/lsa`
   on macOS), private to you and capped at 128 MiB. Repeat listings skip decoding,
   and large galleries no longer evict their own entries. `--no-cache` skips the
