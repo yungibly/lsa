@@ -16,6 +16,9 @@ mod layout;
 mod metadata;
 mod pool;
 mod preview;
+#[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
+mod shared_thumbs;
 mod sort;
 mod style;
 mod svg;
