@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+import time
 import zlib
 from check_pty import APC, BIN, ROOT, capture, check_cursor, images
 from check_layout import plain, run
@@ -211,8 +212,9 @@ def check_decoder_memory(root):
 
 
 def check_preview_time(root):
-    """Time runs out between rows; every remaining name follows as text, and
-    recursive sections share the same limit."""
+    """Once time is up the current row keeps ordinary artwork, every remaining
+    name follows as text, running decodes give up, and later sections share the
+    limit."""
     many = ROOT / 'img-test/generated/many'
     names = sorted(p.name.encode() for p in many.iterdir())
     geometry = dict(cols=122, rows=40, pixels=(976, 680))
@@ -222,7 +224,7 @@ def check_preview_time(root):
     assert all(plain(data).count(name) == 1 for name in names)
     check_cursor(data, 122, 40, 39)
     data = run(['-l', spent, many], **geometry)
-    assert len(images(data)) == 1
+    assert len(images(data)) <= 1  # Only if it was ready at once.
     assert all(plain(data).count(name) == 1 for name in names)
     check_cursor(data, 122, 40, 39)
     tree = root / 'timed'
@@ -233,7 +235,21 @@ def check_preview_time(root):
     # The folders' own artwork precedes any decoding; only one photo is drawn.
     assert len(images(data)) == 3 and plain(data).count(b'photo.png') == 2
     assert len(images(run(['--grid', spent, '--preview-time=none', many], **geometry))) == 40
-    return 4
+    # Sources that take seconds: a 30 MB file of Huffman tables, all of which a
+    # decoder has to read. macOS decodes these itself and may simply reject them.
+    slow = root / 'slow'; slow.mkdir()
+    segment = b'\xff\xc4' + struct.pack('>H', 2 + 17 * 3800) + (b'\x10' + bytes(16)) * 3800
+    photo = (ROOT / 'tests/fixtures/odd-420.jpg').read_bytes()
+    (root / 'slow.jpg').write_bytes(photo[:2] + segment * (30_000_000 // len(segment)) + photo[2:])
+    for i in range(12): (slow / f'{i:02}.jpg').symlink_to(root / 'slow.jpg')
+    for flags in [['--grid'], ['-l'], ['--grid', '--preview-limit=1']]:
+        start = time.perf_counter()
+        data = run([*flags, '--preview-time=0.2', slow, many], **geometry)
+        elapsed = time.perf_counter() - start
+        assert elapsed < 1.5, (flags, elapsed)
+        assert all(plain(data).count(b'%02d.jpg' % i) >= 1 for i in range(12))
+        assert all(plain(data).count(name) == 1 for name in names), flags
+    return 7
 
 
 def png():

@@ -26,7 +26,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const PDF_LIMIT: u64 = crate::preview::SYSTEM_INPUT_LIMIT;
@@ -84,12 +84,23 @@ fn within(
     thread::Builder::new()
         .spawn(move || sender.send(work()))
         .map_err(|_| "no preview thread")?;
-    receiver.recv_timeout(limit).unwrap_or_else(|error| {
-        if error == mpsc::RecvTimeoutError::Timeout {
-            stalled.store(true, Ordering::Relaxed);
+    let start = Instant::now();
+    loop {
+        // Wake up now and then in case the listing itself runs out of time.
+        let left = limit.saturating_sub(start.elapsed());
+        match receiver.recv_timeout(left.min(Duration::from_millis(20))) {
+            Ok(result) => return result,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err("preview failed"),
+            Err(mpsc::RecvTimeoutError::Timeout) if crate::preview::expired() => {
+                return Err("out of time");
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) if start.elapsed() >= limit => {
+                stalled.store(true, Ordering::Relaxed);
+                return Err("preview stalled");
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
-        Err("preview stalled")
-    })
+    }
 }
 
 #[repr(C)]
@@ -415,7 +426,7 @@ fn frame(path: &Path, width: u32, height: u32) -> Result<RgbaImage, &'static str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{io::Write, path::PathBuf, sync::atomic::AtomicUsize, time::Instant};
+    use std::{io::Write, path::PathBuf, sync::atomic::AtomicUsize};
 
     fn scratch(bytes: &[u8]) -> (File, PathBuf) {
         static NEXT: AtomicUsize = AtomicUsize::new(0);

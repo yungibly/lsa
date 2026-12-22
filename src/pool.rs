@@ -1,12 +1,13 @@
 //! Bounded, ordered work: up to `workers` threads process jobs at most
 //! `2 * workers` ahead of the consumer, which receives results strictly in job
 //! order. Output therefore matches sequential work exactly, while memory stays
-//! bounded by the few jobs in flight. A job that panics yields `None`.
+//! bounded by the few jobs in flight. A job that panics yields `Panicked`.
 use std::{
     cell::Cell,
     panic::{self, AssertUnwindSafe},
     sync::{Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError},
     thread,
+    time::{Duration, Instant},
 };
 
 /// Worker thread name; panics inside decoder jobs stay quiet via thread-local guard.
@@ -62,6 +63,13 @@ fn run<J, T>(work: &(impl Fn(&J) -> T + Sync), job: &J) -> Option<T> {
     panic::catch_unwind(AssertUnwindSafe(|| work(job))).ok()
 }
 
+#[derive(Debug, PartialEq)]
+pub enum Next<T> {
+    Done(T),
+    Panicked,
+    TimedOut,
+}
+
 pub struct Results<'a, J, T, W> {
     shared: &'a Shared<T>,
     jobs: &'a [J],
@@ -78,31 +86,42 @@ impl<J, T, W: Fn(&J) -> T + Sync> Results<'_, J, T, W> {
             && (self.inline || lock(&self.shared.state).results[self.next].is_some())
     }
 
+    /// Whether taking a result runs its job on this thread.
+    pub fn is_inline(&self) -> bool {
+        self.inline
+    }
+
     /// Start no further jobs; those already running finish.
     pub fn stop(&self) {
         lock(&self.shared.state).stop = true;
         self.shared.room.notify_all();
     }
 
-    /// The next result in job order, waiting for it if necessary.
-    pub fn next(&mut self) -> Option<T> {
+    /// The next result in job order, waiting up to `limit` for it. Either way
+    /// the following call is about the following job. Inline jobs run to their
+    /// end; they have to watch the time themselves.
+    pub fn next(&mut self, limit: Option<Duration>) -> Next<T> {
         let index = self.next;
         self.next += 1;
         if self.inline {
-            return run(self.work, &self.jobs[index]);
+            return run(self.work, &self.jobs[index]).map_or(Next::Panicked, Next::Done);
         }
+        let start = Instant::now();
         let mut state = lock(&self.shared.state);
         loop {
             if let Some(result) = state.results[index].take() {
                 state.consumed = index + 1;
                 self.shared.room.notify_one();
-                return result;
+                return result.map_or(Next::Panicked, Next::Done);
             }
-            state = self
-                .shared
-                .ready
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
+            let ready = &self.shared.ready;
+            state = match limit.map(|limit| limit.saturating_sub(start.elapsed())) {
+                Some(Duration::ZERO) => return Next::TimedOut,
+                Some(left) => ready
+                    .wait_timeout(state, left)
+                    .map_or_else(|e| e.into_inner().0, |(state, _)| state),
+                None => ready.wait(state).unwrap_or_else(PoisonError::into_inner),
+            };
         }
     }
 }
@@ -208,10 +227,7 @@ pub fn workers() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        sync::atomic::{AtomicUsize, Ordering},
-        time::Duration,
-    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn results_arrive_in_job_order_with_bounded_lookahead() {
@@ -232,7 +248,7 @@ mod tests {
             |results| {
                 (0..jobs.len())
                     .map(|_| {
-                        let value = results.next();
+                        let value = results.next(None);
                         consumed.fetch_add(1, Ordering::SeqCst);
                         value
                     })
@@ -241,7 +257,7 @@ mod tests {
         );
         assert_eq!(
             results,
-            jobs.iter().map(|j| Some(j * 3)).collect::<Vec<_>>()
+            jobs.iter().map(|j| Next::Done(j * 3)).collect::<Vec<_>>()
         );
         // The window is twice the worker count: never further ahead than that.
         assert!(ahead.load(Ordering::SeqCst) <= 8 + 1);
@@ -257,10 +273,15 @@ mod tests {
                 assert!(job != 4, "decoder bug");
                 job
             },
-            |results| (0..10).map(|_| results.next()).collect::<Vec<_>>(),
+            |results| (0..10).map(|_| results.next(None)).collect::<Vec<_>>(),
         );
-        assert_eq!(results[4], None);
-        assert_eq!(results.iter().flatten().count(), 9);
+        for (index, result) in results.iter().enumerate() {
+            let expected = match index {
+                4 => Next::Panicked,
+                _ => Next::Done(index),
+            };
+            assert_eq!(*result, expected);
+        }
         // Consuming only part of the work returns promptly; no job runs past
         // the lookahead window after consumption stops.
         let jobs: Vec<usize> = (0..1000).collect();
@@ -273,9 +294,9 @@ mod tests {
                 thread::sleep(Duration::from_millis(1));
                 job
             },
-            |results| results.next(),
+            |results| results.next(None),
         );
-        assert_eq!(first, Some(0));
+        assert_eq!(first, Next::Done(0));
         assert!(ran.load(Ordering::SeqCst) <= 1 + 4 + 2);
     }
 
@@ -284,12 +305,40 @@ mod tests {
         let none: [u8; 0] = [];
         assert_eq!(ordered(&none, 4, |&j| j, |_| 7), 7);
         assert_eq!(
-            ordered(&[5], 4, |&j| j + 1, |r| (r.next(), r.is_ready())),
-            (Some(6), false)
+            ordered(&[5], 4, |&j| j + 1, |r| (r.next(None), r.is_ready())),
+            (Next::Done(6), false)
         );
         assert_eq!(
-            ordered(&[5, 6], 0, |&j| j, |r| (r.next(), r.next())),
-            (Some(5), Some(6))
+            ordered(&[5, 6], 0, |&j| j, |r| (r.next(None), r.next(None))),
+            (Next::Done(5), Next::Done(6))
         );
+    }
+
+    #[test]
+    fn waiting_ends_at_the_limit_and_later_results_stay_in_step() {
+        let release = AtomicUsize::new(0);
+        let jobs = [0, 1, 2];
+        let taken = ordered(
+            &jobs,
+            3,
+            |&job| {
+                while job == 0 && release.load(Ordering::SeqCst) == 0 {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                job
+            },
+            |results| {
+                let late = results.next(Some(Duration::from_millis(10)));
+                let next = results.next(Some(Duration::from_secs(60)));
+                while !results.is_ready() {
+                    thread::yield_now();
+                }
+                // No time left still takes what is already there.
+                let ready = results.next(Some(Duration::ZERO));
+                release.store(1, Ordering::SeqCst);
+                (late, next, ready)
+            },
+        );
+        assert_eq!(taken, (Next::TimedOut, Next::Done(1), Next::Done(2)));
     }
 }

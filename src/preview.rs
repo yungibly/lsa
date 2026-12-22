@@ -3,7 +3,7 @@ use crate::{
     cache::{Cache, Key},
     filetype::External,
     kitty::Payload,
-    pool::Results,
+    pool::{Next, Results},
 };
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits, RgbaImage, metadata::Orientation};
 use std::{
@@ -52,6 +52,43 @@ impl Artwork {
     }
 }
 
+/// When decoding must stop, for the whole process: once a listing has run out of
+/// time, no preview is wanted any more.
+mod deadline {
+    use std::{
+        sync::{
+            OnceLock,
+            atomic::{AtomicU64, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+
+    const NEVER: u64 = u64::MAX;
+    /// Nanoseconds after `epoch`.
+    static AT: AtomicU64 = AtomicU64::new(NEVER);
+
+    fn now() -> Duration {
+        static EPOCH: OnceLock<Instant> = OnceLock::new();
+        EPOCH.get_or_init(Instant::now).elapsed()
+    }
+    pub fn set(left: Duration) {
+        AT.store((now() + left).as_nanos() as u64, Ordering::Relaxed);
+    }
+    pub fn clear() {
+        AT.store(NEVER, Ordering::Relaxed);
+    }
+    pub fn passed() -> bool {
+        let at = AT.load(Ordering::Relaxed);
+        at != NEVER && now().as_nanos() as u64 >= at
+    }
+}
+
+/// Whether a running decode should give up. Checked wherever one reads its source
+/// or loops over it, so that only system decoders can overrun, and only briefly.
+pub fn expired() -> bool {
+    deadline::passed()
+}
+
 pub struct Budget {
     pub attempts_left: usize,
     pub bytes_left: usize,
@@ -70,25 +107,44 @@ impl Budget {
     }
     /// Take the next decoded preview, charging only the time output is held up
     /// for it: slow terminals and other listing work do not shorten galleries.
-    pub fn take<J, T, W: Fn(&J) -> T + Sync>(
+    /// Once time is up this returns only what is already finished.
+    pub fn take<J, W: Fn(&J) -> Result<Payload, Failure> + Sync>(
         &mut self,
-        results: &mut Results<'_, J, T, W>,
+        results: &mut Results<'_, J, Result<Payload, Failure>, W>,
         out: &mut impl Write,
-    ) -> io::Result<Option<T>> {
+    ) -> io::Result<Result<Payload, Failure>> {
+        if self.out_of_time() && results.is_inline() {
+            return Ok(Err(Failure::Unavailable));
+        }
         // Show what is finished before blocking on a worker.
         if !results.is_ready() {
             out.flush()?;
         }
         let start = Instant::now();
-        let result = results.next();
-        if let Some(left) = &mut self.time_left {
+        // An inline job runs during this call and has to stop itself.
+        if let (true, Some(left)) = (results.is_inline(), self.time_left) {
+            deadline::set(left);
+        }
+        let result = results.next(self.time_left);
+        if let Some(left) = &mut self.time_left
+            && !left.is_zero()
+        {
             *left = left.saturating_sub(start.elapsed());
             if left.is_zero() {
-                // Later listings start no previews either.
+                // Later listings start no previews either, and running decodes
+                // give up instead of holding the prompt.
                 self.attempts_left = 0;
+                results.stop();
+                deadline::set(Duration::ZERO);
+            } else {
+                deadline::clear();
             }
         }
-        Ok(result)
+        Ok(match result {
+            Next::Done(result) => result,
+            Next::Panicked => Err(Failure::Broken),
+            Next::TimedOut => Err(Failure::Unavailable),
+        })
     }
     pub fn out_of_time(&self) -> bool {
         self.time_left.is_some_and(|left| left.is_zero())
@@ -116,7 +172,8 @@ pub enum Failure {
     /// The image could not be read or decoded.
     Broken,
     /// Nothing is wrong with the file: a video or PDF the system has no picture
-    /// of, or a cloud file not on this disk. It keeps its ordinary artwork.
+    /// of, a cloud file not on this disk, or time ran out. It keeps its ordinary
+    /// artwork.
     Unavailable,
 }
 
@@ -160,7 +217,7 @@ pub fn decoding<R>(jobs: &[Job], work: impl FnOnce() -> R) -> R {
 /// Kitty payload directly with no re-compression.
 pub fn decode(job: &Job, cache: &Mutex<&mut Cache<'_>>) -> Result<Payload, Failure> {
     load_payload_shared(&job.path, job.width, job.height, cache).map_err(|error| {
-        if error.is::<Unavailable>() {
+        if error.is::<Unavailable>() || expired() {
             Failure::Unavailable
         } else {
             Failure::Broken
@@ -288,6 +345,10 @@ pub fn load_payload_shared(
         Some(kind) => decode_external(kind, path, &file, &meta, width, height)?,
         None => decode_file(&mut file, meta.len(), width, height, system)?,
     };
+    // System decoders may present a source cut off by the deadline as complete.
+    if expired() {
+        return Err(Unavailable("out of time").into());
+    }
     let payload = Payload::new(image);
     if let Some(key) = key
         && key == Key::new(&file.metadata()?, width, height)
@@ -356,7 +417,13 @@ fn try_reduced_jpeg(file: &mut fs::File, len: u64, width: u32, height: u32) -> O
     }
     let rest = len.checked_sub(2)?;
     bytes.try_reserve_exact(rest as usize).ok()?;
-    file.take(rest).read_to_end(&mut bytes).ok()?;
+    Bounded {
+        reader: file,
+        len: rest,
+        position: 0,
+    }
+    .read_to_end(&mut bytes)
+    .ok()?;
     let reduced = crate::jpeg::reduced(&bytes, |w, h, orientation| {
         // The final box filter needs some excess resolution to stay smooth.
         // Beyond PIXEL_LIMIT nothing else can decode it, so take what exists.
@@ -418,6 +485,9 @@ struct Bounded<R> {
 }
 impl<R: Read> Read for Bounded<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if expired() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
         let count = buf.len().min((self.len - self.position) as usize);
         let read = self.reader.read(&mut buf[..count])?;
         self.position += read as u64;
@@ -431,9 +501,19 @@ impl<R: Read> Read for Bounded<R> {
         let remaining = self.len - self.position;
         buf.try_reserve_exact(remaining as usize)
             .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
-        let read = (&mut self.reader).take(remaining).read_to_end(buf)?;
-        self.position += read as u64;
-        Ok(read)
+        let start = buf.len();
+        // In pieces, to notice the deadline on slow storage.
+        loop {
+            if expired() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let wanted = (self.len - self.position).min(1 << 20);
+            let read = (&mut self.reader).take(wanted).read_to_end(buf)? as u64;
+            self.position += read;
+            if read < wanted || wanted == 0 {
+                return Ok(buf.len() - start);
+            }
+        }
     }
 }
 impl<R: Seek> Seek for Bounded<R> {

@@ -1,19 +1,18 @@
 //! One-eighth-scale JPEG decoding for thumbnails. Each 8×8 block's DC
 //! coefficient is that block's average, so the DC values alone form an exact
 //! box-filtered image at 1/8 size. AC coefficients are skipped in the bit
-//! stream (or, in progressive files, never reached), and no block is ever
-//! transformed or stored: memory is a few bytes per 64 source pixels.
+//! stream (in progressive files, whole scans of them), and no block is ever
+//! transformed: memory is a few bytes per 64 source pixels.
 //!
 //! Anything unusual or damaged returns `None`; the full decoder then decides.
 use image::{RgbImage, metadata::Orientation};
 
-/// 268 megapixels, which need at most 13 MiB of block averages.
+/// 268 megapixels, which need at most 26 MiB of block averages.
 const MAX_PIXELS: usize = 1 << 28;
 const FAST_BITS: u32 = 11;
 /// Set on a table entry that ends the block; other entries advance by at most 32.
 const END: u16 = 0x8000;
-/// DC precision a progressive first scan may omit; a refinement would change
-/// the thumbnail by at most a few levels.
+/// Low DC bits a progressive first scan may leave to later ones.
 const MAX_DC_SHIFT: u8 = 2;
 
 pub struct Reduced {
@@ -24,72 +23,99 @@ pub struct Reduced {
 /// Decode at 1/8 scale if `accept` agrees to the reduced dimensions and
 /// orientation, which it sees before any pixel work.
 pub fn reduced(data: &[u8], accept: impl FnOnce(u32, u32, Orientation) -> bool) -> Option<Reduced> {
-    let mut accept = Some(accept);
-    let mut pos = 2;
-    if !data.starts_with(&[0xff, 0xd8]) {
-        return None;
-    }
-    let mut quant = [0_u16; 4];
-    let mut dc_tables: [Option<Box<Table>>; 4] = Default::default();
-    let mut ac_tables: [Option<Box<Table>>; 4] = Default::default();
-    let mut restart = 0;
-    let mut frame: Option<Frame> = None;
-    let mut jfif = false;
-    let mut adobe = None;
-    let mut orientation = Orientation::NoTransforms;
-    loop {
-        pos = next_marker(data, pos)?;
-        let marker = data[pos - 1];
-        // Standalone markers carry no length. A second image or an early end
-        // means there is nothing usable here.
-        match marker {
-            0x01 | 0xd0..=0xd7 => continue,
-            0xd8 | 0xd9 => return None,
-            _ => {}
+    let mut source = Source {
+        orientation: Orientation::NoTransforms,
+        frame: None,
+        jfif: false,
+        adobe: None,
+    };
+    // A progressive file that ends early still has a picture once every
+    // component's first scan is in.
+    let _ = source.read(data, accept);
+    let frame = source.frame.filter(|f| f.has_every_component())?;
+    Some(Reduced {
+        image: frame.rgb(source.jfif, source.adobe)?,
+        orientation: source.orientation,
+    })
+}
+
+struct Source {
+    orientation: Orientation,
+    frame: Option<Frame>,
+    jfif: bool,
+    adobe: Option<u8>,
+}
+
+impl Source {
+    /// Read until nothing further would change the thumbnail.
+    fn read(
+        &mut self,
+        data: &[u8],
+        accept: impl FnOnce(u32, u32, Orientation) -> bool,
+    ) -> Option<()> {
+        let mut accept = Some(accept);
+        let mut pos = 2;
+        if !data.starts_with(&[0xff, 0xd8]) {
+            return None;
         }
-        let length = usize::from(be16(data, pos)?);
-        let body = data.get(pos + 2..pos.checked_add(length)?)?;
-        pos += length;
-        match marker {
-            0xdb => quantization(body, &mut quant)?,
-            0xc4 => {
-                let progressive = frame.as_ref().is_some_and(|f| f.progressive);
-                huffman(body, progressive, &mut dc_tables, &mut ac_tables)?;
+        let mut quant = [0_u16; 4];
+        let mut dc_tables: [Option<Box<Table>>; 4] = Default::default();
+        let mut ac_tables: [Option<Box<Table>>; 4] = Default::default();
+        let mut restart = 0;
+        loop {
+            if crate::preview::expired() {
+                return None;
             }
-            0xdd => restart = usize::from(be16(body, 0)?),
-            0xe0 => jfif |= body.starts_with(b"JFIF\0"),
-            0xe1 => {
-                if let Some(exif) = body.strip_prefix(b"Exif\0\0") {
-                    orientation =
-                        Orientation::from_exif_chunk(exif).unwrap_or(Orientation::NoTransforms);
-                }
+            pos = next_marker(data, pos)?;
+            let marker = data[pos - 1];
+            // Standalone markers carry no length. A second image or an end
+            // leaves nothing further to read.
+            match marker {
+                0x01 | 0xd0..=0xd7 => continue,
+                0xd8 | 0xd9 => return None,
+                _ => {}
             }
-            0xee if body.starts_with(b"Adobe") => adobe = body.get(11).copied(),
-            // Baseline, extended sequential and progressive Huffman frames.
-            0xc0..=0xc2 => {
-                if frame.is_some() {
-                    return None;
+            let length = usize::from(be16(data, pos)?);
+            let body = data.get(pos + 2..pos.checked_add(length)?)?;
+            pos += length;
+            match marker {
+                0xdb => quantization(body, &mut quant)?,
+                0xc4 => {
+                    let progressive = self.frame.as_ref().is_some_and(|f| f.progressive);
+                    huffman(body, progressive, &mut dc_tables, &mut ac_tables)?;
                 }
-                let new = Frame::new(body, marker == 0xc2)?;
-                let (width, height) = new.reduced_dimensions();
-                if !accept.take()?(width as u32, height as u32, orientation) {
-                    return None;
+                0xdd => restart = usize::from(be16(body, 0)?),
+                0xe0 => self.jfif |= body.starts_with(b"JFIF\0"),
+                0xe1 => {
+                    if let Some(exif) = body.strip_prefix(b"Exif\0\0") {
+                        self.orientation =
+                            Orientation::from_exif_chunk(exif).unwrap_or(Orientation::NoTransforms);
+                    }
                 }
-                frame = Some(new);
+                0xee if body.starts_with(b"Adobe") => self.adobe = body.get(11).copied(),
+                // Baseline, extended sequential and progressive Huffman frames.
+                0xc0..=0xc2 => {
+                    if self.frame.is_some() {
+                        return None;
+                    }
+                    let new = Frame::new(body, marker == 0xc2)?;
+                    let (width, height) = new.reduced_dimensions();
+                    if !accept.take()?(width as u32, height as u32, self.orientation) {
+                        return None;
+                    }
+                    self.frame = Some(new);
+                }
+                // Lossless, hierarchical and arithmetic-coded frames.
+                0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => return None,
+                0xda => {
+                    let frame = self.frame.as_mut()?;
+                    pos = frame.scan(body, data, pos, &quant, &dc_tables, &ac_tables, restart)?;
+                    if frame.components.iter().all(Component::settled) {
+                        return Some(());
+                    }
+                }
+                _ => {}
             }
-            // Lossless, hierarchical and arithmetic-coded frames.
-            0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => return None,
-            0xda => {
-                let frame = frame.as_mut()?;
-                pos = frame.scan(body, data, pos, &quant, &dc_tables, &ac_tables, restart)?;
-                if frame.components.iter().all(|c| c.done) {
-                    return Some(Reduced {
-                        image: frame.rgb(jfif, adobe)?,
-                        orientation,
-                    });
-                }
-            }
-            _ => {}
         }
     }
 }
@@ -330,8 +356,29 @@ struct Component {
     stride: usize,
     /// Blocks covering the image, used when a scan holds only this component.
     blocks: (usize, usize),
-    samples: Vec<u8>,
-    done: bool,
+    /// Quantized DC coefficients: each block's average, in units of `step` / 8.
+    dc: Vec<i16>,
+    step: i32,
+    /// Low bits of `dc` still missing; none known before the first scan.
+    missing: Option<u8>,
+}
+
+impl Component {
+    /// Whether the thumbnail would not visibly gain from later scans: what is
+    /// missing amounts to at most half a level.
+    fn settled(&self) -> bool {
+        self.missing
+            .is_some_and(|bits| ((1 << bits) - 1) * self.step <= 8)
+    }
+
+    #[inline(always)]
+    fn sample(&self, at: usize) -> u8 {
+        // Rounding plus the midpoint of any missing precision.
+        let bias = 4 + ((1 << self.missing.unwrap_or(0)) - 1) * i64::from(self.step) / 2;
+        // The DC term is eight times the block's mean, offset by 128.
+        let mean = (i64::from(self.dc[at]) * i64::from(self.step) + bias) >> 3;
+        (mean + 128).clamp(0, 255) as u8
+    }
 }
 
 struct Frame {
@@ -346,11 +393,11 @@ struct Frame {
 
 struct Plan<'a> {
     component: usize,
-    dc: &'a Table,
+    /// None in a scan that only adds one more bit to each coefficient.
+    dc: Option<&'a Table>,
+    /// None in progressive files, whose DC scans hold nothing else.
     ac: Option<&'a Table>,
-    step: i32,
-    /// Rounding plus the midpoint of any precision the scan leaves out.
-    bias: i32,
+    shift: u8,
     previous: i32,
 }
 
@@ -391,8 +438,9 @@ impl Frame {
                         (width * h).div_ceil(h_max).div_ceil(8),
                         (height * v).div_ceil(v_max).div_ceil(8),
                     ),
-                    samples: vec![128; mcus.0 * h * mcus.1 * v],
-                    done: false,
+                    dc: vec![0; mcus.0 * h * mcus.1 * v],
+                    step: 0,
+                    missing: None,
                 }
             })
             .collect();
@@ -405,6 +453,10 @@ impl Frame {
             mcus,
             components,
         })
+    }
+
+    fn has_every_component(&self) -> bool {
+        self.components.iter().all(|c| c.missing.is_some())
     }
 
     fn reduced_dimensions(&self) -> (usize, usize) {
@@ -428,40 +480,49 @@ impl Frame {
         let &[start, _, approximation] = body.get(1 + 2 * count..4 + 2 * count)? else {
             return None;
         };
-        let (high, low) = (approximation >> 4, approximation & 15);
-        let shift = if self.progressive {
-            if start != 0 || high != 0 {
-                return Some(pos);
-            }
-            if low > MAX_DC_SHIFT {
-                return None;
-            }
-            low
-        } else {
-            0
+        let (high, low) = match self.progressive {
+            true if start != 0 => return Some(pos),
+            true => (approximation >> 4, approximation & 15),
+            false => (0, 0),
         };
+        if low > MAX_DC_SHIFT {
+            return None;
+        }
         let mut plans = Vec::with_capacity(count);
         for spec in specs {
-            let component = self.components.iter().position(|c| c.id == spec[0])?;
-            if self.components[component].done
-                || plans.iter().any(|p: &Plan| p.component == component)
-            {
+            let index = self.components.iter().position(|c| c.id == spec[0])?;
+            let component = &mut self.components[index];
+            if plans.iter().any(|p: &Plan| p.component == index) {
                 return None;
             }
-            let step = i32::from(quant[self.components[component].quant]);
-            if step == 0 {
-                return None;
+            let refines = high > 0;
+            if refines {
+                // Each later scan supplies exactly the next lower bit.
+                if component.missing != Some(high) || low != high - 1 {
+                    return None;
+                }
+            } else {
+                if component.missing.is_some() {
+                    return None;
+                }
+                component.step = i32::from(quant[component.quant]);
+                if component.step == 0 {
+                    return None;
+                }
             }
             plans.push(Plan {
-                component,
-                dc: dc_tables.get(usize::from(spec[1] >> 4))?.as_deref()?,
+                component: index,
+                dc: if refines {
+                    None
+                } else {
+                    Some(dc_tables.get(usize::from(spec[1] >> 4))?.as_deref()?)
+                },
                 ac: if self.progressive {
                     None
                 } else {
                     Some(ac_tables.get(usize::from(spec[1] & 15))?.as_deref()?)
                 },
-                step: step << shift,
-                bias: 4 + ((1 << shift) - 1) * step / 2,
+                shift: low,
                 previous: 0,
             });
         }
@@ -479,6 +540,9 @@ impl Frame {
         let single = plans.len() == 1;
         let mut until_restart = restart;
         for y in 0..rows {
+            if crate::preview::expired() {
+                return None;
+            }
             for x in 0..columns {
                 if restart > 0 {
                     if until_restart == 0 {
@@ -499,16 +563,15 @@ impl Frame {
                     };
                     for by in 0..v {
                         for bx in 0..h {
-                            let sample = plan.block(&mut bits)?;
                             let at = (y * v + by) * component.stride + x * h + bx;
-                            component.samples[at] = sample;
+                            plan.block(&mut bits, &mut component.dc[at])?;
                         }
                     }
                 }
             }
         }
         for plan in &plans {
-            self.components[plan.component].done = true;
+            self.components[plan.component].missing = Some(low);
         }
         Some(bits.pos)
     }
@@ -530,13 +593,8 @@ impl Frame {
             };
             if let [gray] = self.components.as_slice() {
                 let (start, _) = row(gray);
-                for (pixel, &value) in line
-                    .as_chunks_mut::<3>()
-                    .0
-                    .iter_mut()
-                    .zip(&gray.samples[start..])
-                {
-                    *pixel = [value; 3];
+                for (x, pixel) in line.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                    *pixel = [gray.sample(start + x); 3];
                 }
                 continue;
             }
@@ -546,7 +604,7 @@ impl Frame {
             let (a_row, b_row, c_row) = (row(a), row(b), row(c));
             for (x, pixel) in line.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                 let at = |plane: &Component, (start, h): (usize, usize)| {
-                    plane.samples[start + x * h / self.h_max]
+                    plane.sample(start + x * h / self.h_max)
                 };
                 let values = [at(a, a_row), at(b, b_row), at(c, c_row)];
                 *pixel = if stored_rgb { values } else { ycbcr(values) };
@@ -557,11 +615,16 @@ impl Frame {
 }
 
 impl Plan<'_> {
-    /// One block's average sample. The rest of the block is stepped over.
+    /// Read one block's DC coefficient and step over the rest of the block.
     #[inline(always)]
-    fn block(&mut self, bits: &mut Bits) -> Option<u8> {
+    fn block(&mut self, bits: &mut Bits, value: &mut i16) -> Option<()> {
         bits.refill();
-        let entry = self.dc.entry(bits)?;
+        let Some(dc) = self.dc else {
+            *value |= ((bits.window >> 63) as i16) << self.shift;
+            bits.skip(1);
+            return (bits.left >= 0).then_some(());
+        };
+        let entry = dc.entry(bits)?;
         bits.skip(u32::from(entry & 0xff));
         let size = u32::from(entry >> 8);
         if size > 0 {
@@ -595,11 +658,8 @@ impl Plan<'_> {
                 return None;
             }
         }
-        if bits.left < 0 || !(-(1 << 15)..1 << 15).contains(&self.previous) {
-            return None;
-        }
-        // The DC term is eight times the block's mean, offset by 128.
-        Some((((self.previous * self.step + self.bias) >> 3) + 128).clamp(0, 255) as u8)
+        *value = i16::try_from(self.previous << self.shift).ok()?;
+        (bits.left >= 0).then_some(())
     }
 }
 
@@ -771,6 +831,34 @@ mod tests {
                 assert!(a.abs_diff(b) <= 4, "{pixel:?} {expected:?}");
             }
         }
+    }
+
+    #[test]
+    fn coarse_progressive_files_keep_their_colors() {
+        let bytes = include_bytes!("../tests/fixtures/progressive-coarse.jpg");
+        let full = image::load_from_memory(bytes).unwrap().into_rgb8();
+        let worst = |bytes: &[u8]| {
+            let image = reduced(bytes, any).unwrap().image;
+            // Block centers away from the color edges, which quantization blurs.
+            [(4, 4), (28, 4), (4, 20), (28, 20)]
+                .into_iter()
+                .flat_map(|(x, y)| {
+                    let expected = full.get_pixel(x * 8 + 4, y * 8 + 4).0;
+                    let pixel = image.get_pixel(x, y).0;
+                    std::array::from_fn::<_, 3, _>(|i| pixel[i].abs_diff(expected[i]))
+                })
+                .max()
+                .unwrap()
+        };
+        assert!(worst(bytes) <= 1, "{}", worst(bytes));
+        // Cut off before the scan that completes the averages, the picture is
+        // still there, only less exact.
+        let mut scans = bytes
+            .windows(2)
+            .enumerate()
+            .filter(|(_, w)| w == b"\xff\xda");
+        let second = scans.nth(1).unwrap().0;
+        assert!((2..=20).contains(&worst(&bytes[..second])));
     }
 
     #[test]

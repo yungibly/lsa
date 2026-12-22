@@ -847,6 +847,7 @@ mod tests {
 
     #[test]
     fn readonly_storage_hits_and_misses_preserve_previews() {
+        // Root ignores permissions, so this only means something for other users.
         if unsafe { libc::geteuid() } == 0 {
             return;
         }
@@ -854,13 +855,20 @@ mod tests {
         let source = f.source("source.png", 255);
         let mut cache = Cache::new(Location::At(&f.0));
         let expected = preview::load(&source, 32, 24, &mut cache).unwrap();
-        let namespace = f.0.join(NAMESPACE);
-        fs::set_permissions(&namespace, fs::Permissions::from_mode(0o500)).unwrap();
+        let key = Key::new(&fs::metadata(&source).unwrap(), 32, 24);
+        let shard = record_path(&f.0, &key).parent().unwrap().to_owned();
+        let directories = [f.0.join(NAMESPACE), shard];
+        let set_mode = |mode| {
+            for directory in &directories {
+                fs::set_permissions(directory, fs::Permissions::from_mode(mode)).unwrap();
+            }
+        };
+        set_mode(0o500);
         let mut cache = Cache::new(Location::At(&f.0));
         let hit = preview::load(&source, 32, 24, &mut cache);
         let miss = preview::load(&source, 16, 12, &mut cache);
         let clear_result = clear(&f.0);
-        fs::set_permissions(&namespace, fs::Permissions::from_mode(0o700)).unwrap();
+        set_mode(0o700);
         assert_eq!(hit.unwrap(), expected);
         assert!(miss.is_ok() && clear_result.is_err());
         assert_eq!(

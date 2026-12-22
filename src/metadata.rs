@@ -645,17 +645,13 @@ pub fn write<W: Write>(
                 for (row, entry) in entries.iter().enumerate() {
                     // Broken previews get shared error art, unavailable ones an icon.
                     let image = if attempts[row] && !budget.out_of_time() {
-                        let image = budget.take(results, out)?.unwrap_or(Err(Failure::Broken));
-                        if budget.out_of_time() {
-                            results.stop();
-                        }
-                        Some(image)
+                        Some(budget.take(results, out)?)
                     } else {
                         None
                     };
                     write_row(out, row, entry, image, &mut art)?;
                 }
-                // Decodes still running only finish for the cache.
+                // Shown before waiting for running decodes to give up.
                 out.flush()
             },
         )

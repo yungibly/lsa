@@ -116,8 +116,8 @@ entry, and a failed preview never hides a name.
 - Up to four decoders work ahead in parallel; output keeps listing order.
 - `--thumbnail-size=1..12` sets grid height in rows (default 3).
 - `--preview-time=SECONDS` limits how long output waits for previews in total
-  (default 2; `none` waits for all of them). The row being drawn finishes, then
-  remaining names continue as text.
+  (default 2; `none` waits for all of them). When time is up, unfinished pictures
+  in the current row become ordinary icons and remaining names continue as text.
   `--preview-limit=0..4096` sets attempts across all paths (default 256).
 - Tall galleries print into scrollback. Once a budget is spent, remaining names
   continue as compact text.
@@ -130,7 +130,7 @@ entry, and a failed preview never hides a name.
 | Resource | Bound |
 | --- | --- |
 | Preview attempts | 256 by default, 4,096 at most; failures and cache hits count |
-| Preview time | 2 seconds of waiting by default, across all paths; checked between rows |
+| Preview time | 2 seconds of waiting by default, across all paths; running decodes then stop |
 | Image commands | 128 MiB (counted uncompressed) and 4,096 placements per invocation |
 | Decoding | Up to four sources at once, at most eight results ahead of output |
 | Source file | 32 MiB for the Rust decoders; 256 MiB for macOS ImageIO, which reads only what it needs |

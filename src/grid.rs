@@ -116,9 +116,9 @@ pub fn write(
             |results| -> io::Result<()> {
                 let mut shown = 0;
                 for (row_index, row) in entries[..drawn].chunks(columns).enumerate() {
-                    // Time runs out between rows, never inside one.
+                    // A row keeps ordinary artwork for what did not arrive in time;
+                    // text takes over from the next one.
                     if budget.out_of_time() {
-                        results.stop();
                         break;
                     }
                     shown += row.len();
@@ -135,14 +135,16 @@ pub fn write(
                         let decoded;
                         let image = if attempts[row_index * columns + column] {
                             match budget.take(results, out)? {
-                                Some(Ok(payload)) => {
+                                Ok(payload) => {
                                     decoded = payload;
                                     &decoded
                                 }
-                                Some(Err(Failure::Unavailable)) => {
+                                Err(Failure::Unavailable) => {
                                     art.get(entry.artwork(), width, height, style.color)
                                 }
-                                _ => art.get(Icon::Error, width, height, style.color),
+                                Err(Failure::Broken) => {
+                                    art.get(Icon::Error, width, height, style.color)
+                                }
                             }
                         } else {
                             art.get(entry.artwork(), width, height, style.color)
@@ -178,7 +180,7 @@ pub fn write(
                 }
                 columns::Plan::across(remaining, details, term.cols, style)
                     .write(out, dir, remaining, details, style)?;
-                // Decodes still running only finish for the cache.
+                // Shown before waiting for running decodes to give up.
                 out.flush()
             },
         )

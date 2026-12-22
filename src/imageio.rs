@@ -266,6 +266,9 @@ unsafe extern "C" fn read_at(
     let Ok(position) = u64::try_from(position) else {
         return 0;
     };
+    if crate::preview::expired() {
+        return 0;
+    }
     let Some(available) = source.len.checked_sub(position) else {
         return 0;
     };
