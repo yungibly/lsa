@@ -484,7 +484,8 @@ pub fn write<W: Write>(
     let mut jobs = Vec::new();
     let mut attempts = Vec::new();
     let mut none = crate::cache::Cache::new(None);
-    let (cache, mut art) = match previews {
+    let mut unlimited = preview::Budget::new(0, None);
+    let (cache, mut art, budget) = match previews {
         Some(Previews {
             term,
             budget,
@@ -521,9 +522,9 @@ pub fn write<W: Write>(
                 }
                 mini = Some((w, h));
             }
-            (cache, Some(art))
+            (cache, Some(art), budget)
         }
-        None => (&mut none, None),
+        None => (&mut none, None, &mut unlimited),
     };
     let mut write_row = |out: &mut W,
                          row: usize,
@@ -643,18 +644,19 @@ pub fn write<W: Write>(
             |results| -> io::Result<()> {
                 for (row, entry) in entries.iter().enumerate() {
                     // Some(Err) marks a failed preview, drawn with shared error art.
-                    let image = if attempts[row] {
-                        // Show finished lines while a slow source decodes.
-                        if !results.is_ready() {
-                            out.flush()?;
+                    let image = if attempts[row] && !budget.out_of_time() {
+                        let image = budget.take(results, out)?.unwrap_or(Err(()));
+                        if budget.out_of_time() {
+                            results.stop();
                         }
-                        Some(results.next().unwrap_or(Err(())))
+                        Some(image)
                     } else {
                         None
                     };
                     write_row(out, row, entry, image, &mut art)?;
                 }
-                Ok(())
+                // Decodes still running only finish for the cache.
+                out.flush()
             },
         )
     })

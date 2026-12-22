@@ -24,8 +24,8 @@ def peak_memory(args):
     env = os.environ.copy()
     for name in ['TMUX', 'STY', 'ZELLIJ', 'SSH_CONNECTION', 'SSH_CLIENT', 'SSH_TTY']:
         env.pop(name, None)
-    env.update(TERM='xterm-ghostty', TERM_PROGRAM='ghostty')
-    child = subprocess.Popen([str(BIN), *map(str, args)], env=env, stdin=subprocess.DEVNULL,
+    env.update(TERM='xterm-ghostty', TERM_PROGRAM='ghostty', HOME='', XDG_CACHE_HOME='')
+    child = subprocess.Popen([str(BIN), '--preview-time=none', *map(str, args)], env=env, stdin=subprocess.DEVNULL,
                              stdout=slave, stderr=subprocess.DEVNULL)
     os.close(slave)
     data = bytearray()
@@ -136,6 +136,32 @@ def check_decoder_memory(root):
     return 1
 
 
+def check_preview_time(root):
+    """Time runs out between rows; every remaining name follows as text, and
+    recursive sections share the same limit."""
+    many = ROOT / 'img-test/generated/many'
+    names = sorted(p.name.encode() for p in many.iterdir())
+    geometry = dict(cols=122, rows=40, pixels=(976, 680))
+    spent = '--preview-time=0.000000001'
+    data = run(['--grid', spent, many], **geometry)
+    assert len(images(data)) == 5  # One complete row at this width.
+    assert all(plain(data).count(name) == 1 for name in names)
+    check_cursor(data, 122, 40, 39)
+    data = run(['-l', spent, many], **geometry)
+    assert len(images(data)) == 1
+    assert all(plain(data).count(name) == 1 for name in names)
+    check_cursor(data, 122, 40, 39)
+    tree = root / 'timed'
+    for name in ['a', 'b']:
+        (tree / name).mkdir(parents=True)
+        (tree / name / 'photo.png').symlink_to(many / 'image-00.png')
+    data = run(['-R', '--grid', spent, tree], **geometry)
+    # The folders' own artwork precedes any decoding; only one photo is drawn.
+    assert len(images(data)) == 3 and plain(data).count(b'photo.png') == 2
+    assert len(images(run(['--grid', spent, '--preview-time=none', many], **geometry))) == 40
+    return 4
+
+
 def png():
     def chunk(kind, data):
         return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
@@ -149,6 +175,7 @@ def main():
     with tempfile.TemporaryDirectory(dir=ROOT / 'target', prefix='gallery-') as temp:
         root = Path(temp)
         cases += check_decoder_memory(root)
+        cases += check_preview_time(root)
         cases += check_system_formats(root)
         source = root / 'source.png'; source.write_bytes(png())
         many = root / 'many'; many.mkdir()

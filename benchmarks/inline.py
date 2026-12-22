@@ -27,7 +27,8 @@ spec.loader.exec_module(protocol)
 def measure(binary, flags, terminal=False):
     env = os.environ.copy()
     for key in ["NO_COLOR", "LS_COLORS", "TMUX", "STY", "ZELLIJ"]: env.pop(key, None)
-    env.update(TERM="xterm-ghostty", TERM_PROGRAM="ghostty", LC_ALL="C")
+    # HOME is empty so a default thumbnail cache cannot warm one side only.
+    env.update(TERM="xterm-ghostty", TERM_PROGRAM="ghostty", LC_ALL="C", HOME="", XDG_CACHE_HOME="")
     master = slave = None
     if terminal:
         master, slave = pty.openpty()

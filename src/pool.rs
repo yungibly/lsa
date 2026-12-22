@@ -78,6 +78,12 @@ impl<J, T, W: Fn(&J) -> T + Sync> Results<'_, J, T, W> {
             && (self.inline || lock(&self.shared.state).results[self.next].is_some())
     }
 
+    /// Start no further jobs; those already running finish.
+    pub fn stop(&self) {
+        lock(&self.shared.state).stop = true;
+        self.shared.room.notify_all();
+    }
+
     /// The next result in job order, waiting for it if necessary.
     pub fn next(&mut self) -> Option<T> {
         let index = self.next;

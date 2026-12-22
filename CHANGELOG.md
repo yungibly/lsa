@@ -4,6 +4,16 @@ User-facing changes per release. The release workflow publishes each version's
 section as its GitHub release notes. Measurements and their conditions are in
 [benchmarks/README.md](benchmarks/README.md).
 
+## Unreleased
+
+Previews
+
+- Large JPEGs preview about 4.5 times faster on Linux: thumbnails come from the
+  JPEG's own 1/8-scale data instead of decoding every pixel. Photos above 16 MP
+  without an embedded thumbnail now preview instead of showing an error tile.
+- `--preview-time=SECONDS|none` limits how long a listing waits for previews
+  (default 2 seconds in total). Remaining names follow as text.
+
 ## v0.8.0 — 2026-12-18
 
 **Faster listings, faster previews, cache v4, readable ACLs and correctness fixes.**

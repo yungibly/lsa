@@ -9,6 +9,22 @@ binary hashes. Fixtures and fresh reports stay under the ignored
 `benchmarks/local/`; committed reports are copied explicitly. None of these
 measure terminal rendering time or terminal image memory.
 
+## Unreleased — 2026-12-22
+
+Cloud x86-64 Linux VM (4 vCPUs), glibc release builds, medians of 2-7
+interleaved runs, 122×40 PTY with 8×17-pixel cells drained without a renderer,
+OS caches warm, thumbnail cache off, `--preview-time=none`. Synthetic 4:2:0
+JPEGs without EXIF thumbnails; galleries are symlinks to one photo.
+
+| Case | v0.8.0 | After | Notes |
+| --- | ---: | ---: | --- |
+| One 12 MP JPEG | 101.6 ms | 26.5 ms | |
+| One 12 MP progressive JPEG | 217.4 ms | 10.3 ms | first scan only |
+| One 24 MP JPEG | error tile | 45.7 ms | above the full decoder's 16 MP limit |
+| 64 × 12 MP, grid | 1,630 ms (6.2 s CPU) | 358 ms (1.4 s CPU) | 4.6× faster |
+| 256 × 12 MP, grid | 6,372 ms (24.7 s CPU) | 1,398 ms (5.4 s CPU) | fits the default 2 s limit |
+| 64 × 12 MP, `--thumbnail-size=12` | 1,696 ms | 428 ms | |
+
 ## v0.8.0 — 2026-12-18
 
 [Report](v0.8.0.json). Local x86-64 Linux release builds (Intel Core i7-4790,

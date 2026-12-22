@@ -98,6 +98,9 @@ entry, and a failed preview never hides a name.
   ImageIO decoders (loaded only when previewing). Video frames are not decoded.
 - Up to four decoders work ahead in parallel; output keeps listing order.
 - `--thumbnail-size=1..12` sets grid height in rows (default 3).
+- `--preview-time=SECONDS` limits how long output waits for previews in total
+  (default 2; `none` waits for all of them). The row being drawn finishes, then
+  remaining names continue as text.
   `--preview-limit=0..4096` sets attempts across all paths (default 256).
 - Tall galleries print into scrollback. Once a budget is spent, remaining names
   continue as compact text.
@@ -109,10 +112,11 @@ entry, and a failed preview never hides a name.
 | Resource | Bound |
 | --- | --- |
 | Preview attempts | 256 by default, 4,096 at most; failures and cache hits count |
+| Preview time | 2 seconds of waiting by default, across all paths; checked between rows |
 | Image commands | 128 MiB (counted uncompressed) and 4,096 placements per invocation |
 | Decoding | Up to four sources at once, at most eight results ahead of output |
 | Source file | 32 MiB for the Rust decoders; 256 MiB for macOS ImageIO, which reads only what it needs |
-| Decoded image | 16 million pixels at full size, 64 MiB decoder allocations. On macOS, JPEG, HEIF and AVIF decode at reduced resolution up to 64× larger and bigger TIFF/PSD/JPEG XL/RAW use embedded previews; on Linux (and Rust fallback), camera JPEGs with a matching-aspect EXIF thumbnail decode it directly, including above 16 MP |
+| Decoded image | 16 million pixels at full size, 64 MiB decoder allocations. On macOS, JPEG, HEIF and AVIF decode at reduced resolution up to 64× larger and bigger TIFF/PSD/JPEG XL/RAW use embedded previews; on Linux (and Rust fallback), camera JPEGs with a matching-aspect EXIF thumbnail decode it directly, and other JPEGs up to 268 MP use their 1/8-scale data |
 | SVG | 256 KiB, 4,096 XML nodes, 32 levels; no text, external or embedded images, filters, masks, patterns, markers or `use` |
 | Thumbnail | Grid at most 320×240 pixels; long view at most 96×64 |
 | Cache | Opt-in; 256 compressed records, under 76 MiB hard cap (~4–5 MiB typical) |

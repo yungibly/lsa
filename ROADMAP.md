@@ -80,10 +80,6 @@ symlink policies, and fuller long metadata.
 - **Automatic grid threshold.** Grids start when at least half the entries are
   images. Now that long view carries miniatures, a higher threshold might suit
   mixed folders better. Decide from daily use.
-- **Linux JPEG DCT scaling.** v0.8.0 extracts embedded EXIF (IFD1) thumbnails
-  on Linux, speeding up camera JPEGs and lifting the 16 MP cap when present.
-  DCT-scaled decoding (1/2, 1/4, 1/8) would additionally help large JPEGs that
-  lack EXIF thumbnails (e.g. web/stripped exports).
 - **Other terminals.** WezTerm and Konsole implement Kitty graphics; iTerm2 has
   its own protocol; Sixel is widespread. Add any of them only with real-terminal
   evidence, as Rex was added in v0.7.1.

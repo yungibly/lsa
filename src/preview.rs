@@ -2,14 +2,16 @@ use crate::{
     artwork::Icon,
     cache::{Cache, Key},
     kitty::Payload,
+    pool::Results,
 };
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits, RgbaImage, metadata::Orientation};
 use std::{
     fs::{self, OpenOptions},
-    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{Mutex, PoisonError},
+    time::{Duration, Instant},
 };
 
 pub const INPUT_LIMIT: u64 = 32 * 1024 * 1024;
@@ -53,14 +55,42 @@ pub struct Budget {
     pub attempts_left: usize,
     pub bytes_left: usize,
     pub placements_left: usize,
+    /// How much longer output may wait for previews; `None` is unlimited.
+    time_left: Option<Duration>,
 }
 impl Budget {
-    pub fn new(attempts: usize) -> Self {
+    pub fn new(attempts: usize, time: Option<Duration>) -> Self {
         Self {
             attempts_left: attempts,
             bytes_left: OUTPUT_LIMIT,
             placements_left: PLACEMENT_LIMIT,
+            time_left: time,
         }
+    }
+    /// Take the next decoded preview, charging only the time output is held up
+    /// for it: slow terminals and other listing work do not shorten galleries.
+    pub fn take<J, T, W: Fn(&J) -> T + Sync>(
+        &mut self,
+        results: &mut Results<'_, J, T, W>,
+        out: &mut impl Write,
+    ) -> io::Result<Option<T>> {
+        // Show what is finished before blocking on a worker.
+        if !results.is_ready() {
+            out.flush()?;
+        }
+        let start = Instant::now();
+        let result = results.next();
+        if let Some(left) = &mut self.time_left {
+            *left = left.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                // Later listings start no previews either.
+                self.attempts_left = 0;
+            }
+        }
+        Ok(result)
+    }
+    pub fn out_of_time(&self) -> bool {
+        self.time_left.is_some_and(|left| left.is_zero())
     }
     pub fn can_draw(&self, bytes: usize) -> bool {
         self.placements_left > 0 && bytes <= self.bytes_left
@@ -191,13 +221,16 @@ fn decode_file(
             Err(_) => {}
         }
     }
-    // On platforms without ImageIO, try an embedded JPEG EXIF thumbnail before
-    // decoding a full multi-megapixel source. Always rewind before fallback.
+    // Without ImageIO, prefer a camera JPEG's embedded thumbnail, then the
+    // JPEG's own 1/8-scale data, over decoding every pixel. Both decline
+    // sources they cannot represent well; always rewind before the next step.
     if !system {
-        if let Some(image) = try_exif_thumbnail(file, len, width, height) {
-            return Ok(image);
+        for attempt in [try_exif_thumbnail, try_reduced_jpeg] {
+            if let Some(image) = attempt(file, len, width, height) {
+                return Ok(image);
+            }
+            file.seek(SeekFrom::Start(0))?;
         }
-        file.seek(SeekFrom::Start(0))?;
     }
     // ImageIO reads with pread, leaving this descriptor's offset at the start.
     let source = Bounded {
@@ -208,21 +241,46 @@ fn decode_file(
     decode_reader(BufReader::new(source), width, height)
 }
 
+/// The box a stored image must fit so that it fits `width`×`height` upright.
+fn stored_box(orientation: Orientation, width: u32, height: u32) -> (u32, u32) {
+    match orientation {
+        Orientation::Rotate90
+        | Orientation::Rotate270
+        | Orientation::Rotate90FlipH
+        | Orientation::Rotate270FlipH => (height, width),
+        _ => (width, height),
+    }
+}
+
+fn try_reduced_jpeg(file: &mut fs::File, len: u64, width: u32, height: u32) -> Option<RgbaImage> {
+    let mut bytes = vec![0; 2];
+    file.read_exact(&mut bytes).ok()?;
+    if bytes != [0xff, 0xd8] {
+        return None;
+    }
+    let rest = len.checked_sub(2)?;
+    bytes.try_reserve_exact(rest as usize).ok()?;
+    file.take(rest).read_to_end(&mut bytes).ok()?;
+    let reduced = crate::jpeg::reduced(&bytes, |w, h, orientation| {
+        // The final box filter needs some excess resolution to stay smooth.
+        // Beyond PIXEL_LIMIT nothing else can decode it, so take what exists.
+        let (box_w, box_h) = stored_box(orientation, width, height);
+        let (fit_w, fit_h) = fit_dimensions(w, h, box_w, box_h);
+        (w * 2 >= fit_w * 3 && h * 2 >= fit_h * 3) || u64::from(w) * u64::from(h) * 64 > PIXEL_LIMIT
+    })?;
+    drop(bytes);
+    Some(finish_image(
+        DynamicImage::ImageRgb8(reduced.image),
+        reduced.orientation,
+        width,
+        height,
+    ))
+}
+
 fn try_exif_thumbnail(file: &mut fs::File, len: u64, width: u32, height: u32) -> Option<RgbaImage> {
     let thumb = crate::exif::extract(file, len)?;
     let (tw, th) = thumb.thumb_dims;
-    let swap = matches!(
-        thumb.orientation,
-        Orientation::Rotate90
-            | Orientation::Rotate270
-            | Orientation::Rotate90FlipH
-            | Orientation::Rotate270FlipH
-    );
-    let (req_w, req_h) = if swap {
-        (height, width)
-    } else {
-        (width, height)
-    };
+    let (req_w, req_h) = stored_box(thumb.orientation, width, height);
     let (fit_w, fit_h) = fit_dimensions(tw, th, req_w, req_h);
     let oversized_main = thumb
         .main_dims
@@ -474,18 +532,7 @@ fn finish_image(
 ) -> RgbaImage {
     // Rotate only the thumbnail, avoiding a second full-resolution allocation
     // and a full-image rotation pass for portrait JPEGs.
-    let swap = matches!(
-        orientation,
-        Orientation::Rotate90
-            | Orientation::Rotate270
-            | Orientation::Rotate90FlipH
-            | Orientation::Rotate270FlipH
-    );
-    let (target_w, target_h) = if swap {
-        (height, width)
-    } else {
-        (width, height)
-    };
+    let (target_w, target_h) = stored_box(orientation, width, height);
     let (src_w, src_h) = (image.width(), image.height());
     let (dst_w, dst_h) = fit_dimensions(src_w, src_h, target_w, target_h);
     let mut thumb = match &image {
@@ -756,15 +803,15 @@ mod tests {
     }
     #[test]
     fn attempts_include_failures_and_output_is_bounded() {
-        let mut b = Budget::new(2);
+        let mut b = Budget::new(2, None);
         assert!(b.begin(100));
         assert!(b.begin(100));
         assert!(!b.begin(100));
-        let mut b = Budget::new(10);
+        let mut b = Budget::new(10, None);
         b.bytes_left = 99;
         assert!(!b.begin(100));
         assert_eq!(b.attempts_left, 10);
-        let mut b = Budget::new(4096);
+        let mut b = Budget::new(4096, None);
         for _ in 0..PLACEMENT_LIMIT {
             assert!(b.can_draw(1));
             b.placed(1);

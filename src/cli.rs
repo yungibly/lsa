@@ -1,4 +1,4 @@
-use std::{ffi::OsString, path::PathBuf};
+use std::{ffi::OsString, path::PathBuf, time::Duration};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Protocol {
@@ -115,6 +115,8 @@ pub struct Options {
     pub hyperlink: When,
     pub protocol: Protocol,
     pub preview_limit: usize,
+    /// Longest total wait for previews; `None` waits for all of them.
+    pub preview_time: Option<Duration>,
     pub thumbnail_size: Option<usize>,
     pub diagnose: bool,
     pub cache_dir: Option<PathBuf>,
@@ -200,6 +202,9 @@ Images:
   --protocol=auto|kitty|none
                         Auto recognizes Ghostty, Kitty and Rex sessions
   --preview-limit=N     Preview attempts across all paths (0..4096; default 256)
+  --preview-time=SECONDS|none
+                        Longest wait for previews (default 2); names of the
+                        remaining entries follow as text
   --cache-dir=PATH      Opt-in, bounded thumbnail cache (also accepts a space)
   --no-cache            Disable caching regardless of option order
   --clear-cache         Clear the selected cache and exit; requires --cache-dir
@@ -331,9 +336,25 @@ fn parse_width(value: &str) -> Result<usize, String> {
         .ok_or_else(|| "width must be an integer from 1 to 65535".into())
 }
 
+fn parse_seconds(value: &str) -> Result<Option<Duration>, String> {
+    if value == "none" {
+        return Ok(None);
+    }
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|n| *n > 0.0 && *n <= 3600.0)
+        .map(|n| Some(Duration::from_secs_f64(n)))
+        .ok_or_else(|| {
+            "--preview-time must be none or seconds above 0, up to 3600; --no-images disables previews"
+                .into()
+        })
+}
+
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, String> {
     let mut opts = Options {
         preview_limit: 256,
+        preview_time: Some(Duration::from_secs(2)),
         human: true,
         ..Options::default()
     };
@@ -469,6 +490,10 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, String
                     "none" => Protocol::None,
                     _ => return Err("protocol must be auto, kitty, or none".into()),
                 };
+            }
+            _ if s == "--preview-time" || s.starts_with("--preview-time=") => {
+                let value = option_value(s, &mut args, "--preview-time requires seconds or none")?;
+                opts.preview_time = parse_seconds(&value)?;
             }
             _ if s == "--preview-limit"
                 || s.starts_with("--preview-limit=")
@@ -784,6 +809,18 @@ mod tests {
             assert!(args(&[a]).is_err(), "{a}");
         }
         assert_eq!(args(&["--preview-limit=0"]).unwrap().preview_limit, 0);
+        assert_eq!(
+            args(&[]).unwrap().preview_time,
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(args(&["--preview-time=none"]).unwrap().preview_time, None);
+        assert_eq!(
+            args(&["--preview-time", "0.5"]).unwrap().preview_time,
+            Some(Duration::from_millis(500))
+        );
+        for bad in ["0", "-1", "nan", "inf", "3601", "soon", ""] {
+            assert!(args(&[&format!("--preview-time={bad}")]).is_err(), "{bad}");
+        }
     }
     #[test]
     fn explicit_appearance_flags_follow_argument_order() {

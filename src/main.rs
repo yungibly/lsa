@@ -10,6 +10,7 @@ mod filetype;
 mod grid;
 #[cfg(target_os = "macos")]
 mod imageio;
+mod jpeg;
 mod kitty;
 mod layout;
 mod metadata;
@@ -89,7 +90,7 @@ fn run<W: Write>(opts: &cli::Options, out: &mut W) -> io::Result<u8> {
     if opts.diagnose {
         writeln!(
             out,
-            "stdout_tty={}\nterminal={}\nversion={}\ngeometry={}x{}\ncell_pixels={}x{}{}\nkitty={}\nreason={}\npreview_attempts={}\nimage_output_limit={}\nimage_placement_limit={}\ninput_limit={}\npixel_limit={}\ndecoder_alloc_limit={} (best effort)\ndecode_workers={}\nsystem_decoder={}\ncache={}\nterminal_validation=see docs/compatibility.md",
+            "stdout_tty={}\nterminal={}\nversion={}\ngeometry={}x{}\ncell_pixels={}x{}{}\nkitty={}\nreason={}\npreview_attempts={}\npreview_seconds={}\nimage_output_limit={}\nimage_placement_limit={}\ninput_limit={}\npixel_limit={}\ndecoder_alloc_limit={} (best effort)\ndecode_workers={}\nsystem_decoder={}\ncache={}\nterminal_validation=see docs/compatibility.md",
             term.tty,
             term.name,
             term.version,
@@ -105,6 +106,8 @@ fn run<W: Write>(opts: &cli::Options, out: &mut W) -> io::Result<u8> {
             term.kitty,
             term.reason,
             opts.preview_limit,
+            opts.preview_time
+                .map_or_else(|| "none".into(), |t| t.as_secs_f64().to_string()),
             preview::OUTPUT_LIMIT,
             preview::PLACEMENT_LIMIT,
             preview::INPUT_LIMIT,
@@ -135,7 +138,7 @@ fn run<W: Write>(opts: &cli::Options, out: &mut W) -> io::Result<u8> {
     }
     let mut failed = false;
     let mut printed = false;
-    let mut budget = preview::Budget::new(opts.preview_limit);
+    let mut budget = preview::Budget::new(opts.preview_limit, opts.preview_time);
     let mut cache = cache::Cache::new(opts.cache_path());
     let mut art = preview::Artwork::default();
     let mut owners = metadata::FormatCache::default();

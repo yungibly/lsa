@@ -31,7 +31,8 @@ def capture(args, *, cols=80, rows=24, pixels=(640, 384), environment=None, pref
     env = os.environ.copy()
     for name in ["TMUX", "STY", "ZELLIJ", "LS_COLORS", "NO_COLOR", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]:
         env.pop(name, None)
-    env.update(TERM="xterm-ghostty", TERM_PROGRAM="ghostty")
+    # No default thumbnail cache: checks must not read or write the user's.
+    env.update(TERM="xterm-ghostty", TERM_PROGRAM="ghostty", HOME="", XDG_CACHE_HOME="")
     for name, value in (environment or {}).items():
         if value is None:
             env.pop(name, None)
@@ -42,6 +43,8 @@ def capture(args, *, cols=80, rows=24, pixels=(640, 384), environment=None, pref
         os.setsid()
         fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
     flags = [] if decorated else ["--color=never", "--icons=never", "--hyperlink=never", "-F"]
+    # A busy machine must not turn expected previews into text.
+    flags.append("--preview-time=none")
     child = subprocess.Popen([*prefix, str(BIN), *flags, *map(str, args)], cwd=ROOT, env=env,
                              stdin=slave if tty_input else subprocess.DEVNULL,
                              stdout=slave, stderr=subprocess.PIPE,

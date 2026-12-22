@@ -114,7 +114,14 @@ pub fn write(
             pool::workers(),
             |job| preview::decode(job, &cache),
             |results| -> io::Result<()> {
+                let mut shown = 0;
                 for (row_index, row) in entries[..drawn].chunks(columns).enumerate() {
+                    // Time runs out between rows, never inside one.
+                    if budget.out_of_time() {
+                        results.stop();
+                        break;
+                    }
+                    shown += row.len();
                     // Reserve the image area AND a label line before placing images.
                     // This scrolls first, so a placement never extends below the
                     // visible screen.
@@ -124,13 +131,10 @@ pub fn write(
                     for (column, entry) in row.iter().enumerate() {
                         // Stay below the row while waiting for a decode, so
                         // interrupting a slow input leaves the cursor clear of images
-                        // already emitted. Only flush before blocking on a worker.
+                        // already emitted.
                         let decoded;
                         let image = if attempts[row_index * columns + column] {
-                            if !results.is_ready() {
-                                out.flush()?;
-                            }
-                            match results.next() {
+                            match budget.take(results, out)? {
                                 Some(Ok(payload)) => {
                                     decoded = payload;
                                     &decoded
@@ -165,12 +169,14 @@ pub fn write(
                 }
                 // Once a budget is spent, remaining names continue the gallery's
                 // across-the-row order as compact text.
-                let remaining = &entries[drawn..];
+                let remaining = &entries[shown..];
                 if remaining.is_empty() {
                     return Ok(());
                 }
                 columns::Plan::across(remaining, details, term.cols, style)
-                    .write(out, dir, remaining, details, style)
+                    .write(out, dir, remaining, details, style)?;
+                // Decodes still running only finish for the cache.
+                out.flush()
             },
         )
     })
