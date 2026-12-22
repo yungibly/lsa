@@ -40,8 +40,8 @@ terminals (GNOME Terminal, Ptyxis), mintty and Zed, where no Kitty graphics were
 
 ### v0.8.0 user confirmation (2026-12-22)
 
-The user reported the pending v0.8.0 visual checks as all good. Terminal, version and
-geometry were not recorded.
+The user reported the pending visual checks as all good. Which items, terminals,
+versions and geometry were not recorded.
 
 ### v0.8.0 local verification (2026-12-18)
 
@@ -67,7 +67,7 @@ Run on x86-64 Linux (Intel Core i7-4790) across merged PRs #9, #10, #11 and the
   warm 64/128-entry grids; see [benchmarks](../benchmarks/README.md).
 - Release-tool tests, `scripts/release.py validate --tag v0.8.0`, and
   `scripts/package.py` pass locally. Real-terminal rendering verification of
-  v0.8.0 in Ghostty and Rex remains pending user testing.
+  v0.8.0 was confirmed later (above).
 
 ### v0.8.0 hosted results (2026-12-18)
 
@@ -98,7 +98,7 @@ Run on x86-64 Linux (Intel Core i7-4790) across merged PRs #9, #10, #11 and the
   (`lsa 0.8.0`), `--diagnose --cache-dir` (`lsa-thumbnails-v4`, 256 slots,
   78,972,245-byte cap, `kitty=true` under `TERM=xterm-rex`), space-separated
   `--fields size`, and plain pipe smoke checks. Real-terminal rendering of
-  v0.8.0 remains pending user verification.
+  v0.8.0 was confirmed later (above).
 
 ### Rex graphics (2026-11-18, v0.7.1)
 
