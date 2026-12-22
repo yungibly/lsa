@@ -154,7 +154,7 @@ fn run<W: Write>(opts: &cli::Options, out: &mut W) -> io::Result<u8> {
     let mut failed = false;
     let mut printed = false;
     let mut budget = preview::Budget::new(opts.preview_limit, opts.preview_time);
-    let cache = cache::Cache::new(opts.cache_location());
+    let cache = cache::Cache::new(opts.cache_location(), opts.preview_time);
     let mut art = preview::Artwork::default();
     let mut owners = metadata::FormatCache::default();
     let mut explained = opts.layout_notice().is_some();

@@ -139,7 +139,7 @@ entry, and a failed preview never hides a name.
 | Videos and PDFs (macOS) | PDFs up to 256 MiB; videos of any size, read by index. A file that takes over 3 seconds is abandoned and ends such previews for that listing |
 | SVG | 256 KiB, 4,096 XML nodes, 32 levels; no text, external or embedded images, filters, masks, patterns, markers or `use` |
 | Thumbnail | Grid at most 320×240 pixels; long view at most 96×64 |
-| Cache | 128 MiB of disk blocks, about 9,000 typical grid thumbnails or 32,000 long-view ones. At most a quarter second per listing goes to storing and to lookups that find nothing |
+| Cache | 128 MiB of disk blocks, about 9,000 typical grid thumbnails or 32,000 long-view ones. At most an eighth of `--preview-time` goes to storing and to lookups that find nothing |
 
 Exit codes: 0 success (including closed pipes), 1 listing, output or cache-clear
 error, 2 invalid options.

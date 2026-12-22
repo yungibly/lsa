@@ -42,9 +42,6 @@ const RECORD_LIMIT: u64 = (HEADER_LEN + 320 * 240 * 4) as u64;
 pub const STORAGE_LIMIT: u64 = SHARDS as u64 * SHARD_LIMIT + RECORD_LIMIT.next_multiple_of(BLOCK);
 const STAGING: &CStr = c"staging.tmp";
 const LOCK: &CStr = c"lock";
-/// How long one invocation spends on lookups that find nothing and on writes
-/// before it stops using storage: a slow home directory must not cost previews.
-const OVERHEAD_LIMIT: Duration = Duration::from_millis(250);
 const FLAG_RAW: u8 = 0;
 const FLAG_ZLIB: u8 = 1;
 
@@ -145,7 +142,10 @@ pub struct Cache<'a> {
     store: OnceLock<Option<io::Result<Store>>>,
     /// Insertions share one staging file. Lookups need no lock.
     writing: Mutex<()>,
-    /// Nanoseconds counted against `OVERHEAD_LIMIT`.
+    /// How long to spend on lookups that find nothing and on writes before no
+    /// longer using storage: a slow home directory must not cost previews.
+    patience: Option<Duration>,
+    /// Nanoseconds of that spent.
     overhead: AtomicU64,
     hits: AtomicUsize,
     misses: AtomicUsize,
@@ -154,9 +154,11 @@ pub struct Cache<'a> {
 }
 
 impl<'a> Cache<'a> {
-    pub fn new(location: Location<'a>) -> Self {
+    /// `preview_time` is how long the whole listing may wait for previews.
+    pub fn new(location: Location<'a>, preview_time: Option<Duration>) -> Self {
         Self {
             location,
+            patience: preview_time.map(|time| time / 8),
             store: OnceLock::new(),
             writing: Mutex::new(()),
             overhead: AtomicU64::new(0),
@@ -180,7 +182,9 @@ impl<'a> Cache<'a> {
     /// Whether to look thumbnails up and store new ones.
     pub fn enabled(&self) -> bool {
         self.location != Location::Off
-            && self.overhead.load(Ordering::Relaxed) < OVERHEAD_LIMIT.as_nanos() as u64
+            && self.patience.is_none_or(|patience| {
+                Duration::from_nanos(self.overhead.load(Ordering::Relaxed)) < patience
+            })
     }
 
     fn spent(&self, start: Instant) {
@@ -645,7 +649,7 @@ mod tests {
         let f = Fixture::new();
         let source = f.source("source.bmp", 255);
         let cache_path = f.0.join("cache");
-        let cache = Cache::new(Location::At(&cache_path));
+        let cache = Cache::new(Location::At(&cache_path), None);
         let original = preview::load(&source, 32, 24, &cache).unwrap();
         assert_eq!(preview::load(&source, 32, 24, &cache).unwrap(), original);
         assert_eq!(
@@ -698,7 +702,7 @@ mod tests {
     fn corruption_truncation_oversize_and_old_version_recover() {
         let f = Fixture::new();
         let source = f.source("source.png", 255);
-        let cache = Cache::new(Location::At(&f.0));
+        let cache = Cache::new(Location::At(&f.0), None);
         let expected = preview::load(&source, 32, 24, &cache).unwrap();
         let key = Key::new(&fs::metadata(source.clone()).unwrap(), 32, 24);
         for damage in 0..5 {
@@ -844,9 +848,13 @@ mod tests {
     fn slow_storage_is_given_up_without_losing_previews() {
         let f = Fixture::new();
         let source = f.source("source.png", 255);
-        let cache = Cache::new(Location::At(&f.0));
+        let time = Duration::from_secs(3600);
+        let cache = Cache::new(Location::At(&f.0), Some(time));
         let expected = preview::load(&source, 32, 24, &cache).unwrap();
-        cache.spent(Instant::now() - OVERHEAD_LIMIT);
+        assert_eq!(cache.stats().writes, 1);
+        cache
+            .overhead
+            .store((time / 8).as_nanos() as u64, Ordering::Relaxed);
         let before = cache.stats();
         assert_eq!(preview::load(&source, 32, 24, &cache).unwrap(), expected);
         assert!(preview::load(&source, 16, 12, &cache).is_ok());
@@ -917,7 +925,7 @@ mod tests {
         let source = f.source("source.png", 255);
         let store = Store::open(&f.0, true).unwrap();
         let held = store.acquire().unwrap();
-        let cache = Cache::new(Location::At(&f.0));
+        let cache = Cache::new(Location::At(&f.0), None);
         assert!(preview::load(&source, 32, 24, &cache).is_ok());
         assert_eq!(
             (
@@ -947,7 +955,7 @@ mod tests {
         }
         let f = Fixture::new();
         let source = f.source("source.png", 255);
-        let cache = Cache::new(Location::At(&f.0));
+        let cache = Cache::new(Location::At(&f.0), None);
         let expected = preview::load(&source, 32, 24, &cache).unwrap();
         let key = Key::new(&fs::metadata(&source).unwrap(), 32, 24);
         let shard = record_path(&f.0, &key).parent().unwrap().to_owned();
@@ -958,7 +966,7 @@ mod tests {
             }
         };
         set_mode(0o500);
-        let cache = Cache::new(Location::At(&f.0));
+        let cache = Cache::new(Location::At(&f.0), None);
         let hit = preview::load(&source, 32, 24, &cache);
         let miss = preview::load(&source, 16, 12, &cache);
         let clear_result = clear(&f.0);
@@ -986,15 +994,15 @@ mod tests {
     fn unavailable_storage_and_symlinks_never_redirect_writes_or_clear() {
         let f = Fixture::new();
         let source = f.source("source.png", 255);
-        let disabled = Cache::new(Location::Off);
+        let disabled = Cache::new(Location::Off, None);
         let expected = preview::load(&source, 32, 24, &disabled).unwrap();
         let unavailable = f.0.join("not-a-directory");
         fs::write(&unavailable, b"preserve").unwrap();
-        let cache = Cache::new(Location::At(&unavailable));
+        let cache = Cache::new(Location::At(&unavailable), None);
         assert_eq!(preview::load(&source, 32, 24, &cache).unwrap(), expected);
         assert_eq!(cache.stats().errors, 1);
         assert_eq!(fs::read(&unavailable).unwrap(), b"preserve");
-        let cache = Cache::new(Location::At(&f.0));
+        let cache = Cache::new(Location::At(&f.0), None);
         preview::load(&source, 32, 24, &cache).unwrap();
         let key = Key::new(&fs::metadata(&source).unwrap(), 32, 24);
         let record = record_path(&f.0, &key);
@@ -1011,7 +1019,7 @@ mod tests {
         let redirected = f.0.join("redirected");
         fs::create_dir(&redirected).unwrap();
         symlink(f.0.join(NAMESPACE), redirected.join(NAMESPACE)).unwrap();
-        let cache = Cache::new(Location::At(&redirected));
+        let cache = Cache::new(Location::At(&redirected), None);
         assert_eq!(preview::load(&source, 32, 24, &cache).unwrap(), expected);
         assert_eq!(cache.stats().writes, 0);
         assert!(clear(&redirected).is_err());

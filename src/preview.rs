@@ -1042,7 +1042,7 @@ mod tests {
         RgbaImage::from_pixel(30, 20, Rgba([200, 30, 30, 255]))
             .save_with_format(&path, image::ImageFormat::Png)
             .unwrap();
-        let cache = Cache::new(crate::cache::Location::Off);
+        let cache = Cache::new(crate::cache::Location::Off, None);
         let image = load(&path, 30, 20, &cache);
         std::fs::remove_file(&path).unwrap();
         assert_eq!(image.unwrap().get_pixel(15, 10), &Rgba([200, 30, 30, 255]));

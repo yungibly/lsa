@@ -34,10 +34,11 @@ replace them or you run `lsa --clear-cache`. Use `--no-cache` to leave none.
 The cache object is invocation-local and shared across operands and decode
 workers. Lookups run in parallel without a lock. Insertions take a process-local
 lock, never held while reading sources or decoding; `flock` serializes writing
-processes. After 250 ms spent on insertions and on lookups that found nothing, an
-invocation stops using storage, so a slow home directory delays a listing by about
-that much and fills the cache over several listings. Hits are not counted: they
-replace decoding, which usually reads more from the same disk.
+processes. An invocation stops using storage after an eighth of `--preview-time`
+(250 ms by default; no limit with `none`) spent on insertions and on lookups that
+found nothing, so a slow home directory delays a listing by about that much and
+fills the cache over several listings. Hits are not counted: they replace decoding,
+which usually reads more from the same disk.
 Two workers decoding the same source identity at once can both miss before the
 first write lands (bounded by the lookahead window); warm listings are exact.
 Storage opens
