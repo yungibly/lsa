@@ -104,9 +104,10 @@ entry, and a failed preview never hides a name.
   `--preview-limit=0..4096` sets attempts across all paths (default 256).
 - Tall galleries print into scrollback. Once a budget is spent, remaining names
   continue as compact text.
-- An opt-in thumbnail cache (`--cache-dir=PATH`) is bounded to 256 compressed
-  records (typically a few MiB; hard worst-case cap under 76 MiB); see
-  [cache design](cache.md). `--diagnose PATH` explains the chosen layout,
+- Thumbnails are cached in `~/.cache/lsa` (`~/Library/Caches/lsa` on macOS, or
+  under `$XDG_CACHE_HOME`), private to you and capped at 128 MiB, oldest dropped
+  first. `--no-cache` skips it, `--clear-cache` empties it and `--cache-dir=PATH`
+  moves it; see [cache design](cache.md). `--diagnose PATH` explains the chosen layout,
   limits and decoders without decoding anything.
 
 | Resource | Bound |
@@ -119,7 +120,7 @@ entry, and a failed preview never hides a name.
 | Decoded image | 16 million pixels at full size, 64 MiB decoder allocations. On macOS, JPEG, HEIF and AVIF decode at reduced resolution up to 64× larger and bigger TIFF/PSD/JPEG XL/RAW use embedded previews; on Linux (and Rust fallback), camera JPEGs with a matching-aspect EXIF thumbnail decode it directly, and other JPEGs up to 268 MP use their 1/8-scale data |
 | SVG | 256 KiB, 4,096 XML nodes, 32 levels; no text, external or embedded images, filters, masks, patterns, markers or `use` |
 | Thumbnail | Grid at most 320×240 pixels; long view at most 96×64 |
-| Cache | Opt-in; 256 compressed records, under 76 MiB hard cap (~4–5 MiB typical) |
+| Cache | 128 MiB, about 10,000 typical grid thumbnails |
 
 Exit codes: 0 success (including closed pipes), 1 listing, output or cache-clear
 error, 2 invalid options.

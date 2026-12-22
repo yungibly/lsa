@@ -7,12 +7,13 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 
 from check_pty import APC, BIN, ROOT, capture, images
 
 STATS = re.compile(rb"lsa: cache: (\d+) hits, (\d+) misses, (\d+) writes, (\d+) errors\n")
-NAMESPACE = "lsa-thumbnails-v4"
+NAMESPACE = "lsa-thumbnails-v5"
 
 
 def run(args, **kwargs):
@@ -28,9 +29,55 @@ def clear(cache):
                           capture_output=True)
 
 
+def files(directory):
+    return [p for p in directory.rglob("*") if p.is_file()]
+
+
+def records(namespace):
+    return [p for p in files(namespace) if p.parent != namespace]
+
+
 def snapshot(directory):
-    return {p.name: (p.stat().st_ino, p.stat().st_size, p.stat().st_mtime_ns)
-            for p in directory.iterdir()}
+    return {p: (p.stat().st_ino, p.stat().st_size, p.stat().st_mtime_ns) for p in files(directory)}
+
+
+def check_default_location(root):
+    """The user's cache directory is used without asking, privately, and only
+    when it is theirs."""
+    many = ROOT / "img-test/generated/many"
+    cases = 0
+    home = root / "home"
+    home.mkdir()
+    platform = "Library/Caches" if sys.platform == "darwin" else ".cache"
+    for environment, base in [
+        ({"HOME": str(home)}, home / platform),
+        ({"HOME": str(home), "XDG_CACHE_HOME": str(root / "xdg")}, root / "xdg"),
+    ]:
+        namespace = base / "lsa" / NAMESPACE
+        # Text listings, pipes and --no-cache leave no trace.
+        for args in [["-l", "--no-images", many], ["-C", many], ["--grid", "--no-cache", many],
+                     ["--grid", "--diagnose", many]]:
+            run(args, environment=environment)
+            assert not base.exists(), args
+        cold, stats, err = run(["--grid", many], environment=environment)
+        assert not err and stats[2] >= 1 and stats[3] == 0, (stats, err)
+        assert namespace.stat().st_mode & 0o777 == 0o700
+        assert all(p.stat().st_mode & 0o077 == 0 for p in files(namespace))
+        warm, stats, err = run(["--grid", many], environment=environment)
+        assert warm == cold and not err and stats == (40, 0, 0, 0), stats
+        clean = subprocess.run([str(BIN), "--clear-cache"], capture_output=True,
+                               env={"XDG_CACHE_HOME": "", **environment})
+        assert clean.returncode == 0 and not clean.stderr, clean
+        assert not records(namespace) and (namespace / "lock").exists()
+        cases += 1
+    for environment in [{"HOME": ""}, {"HOME": "relative"}, {"HOME": None}]:
+        data, stats, err = run(["--grid", many], environment=environment)
+        assert data == cold and stats == (0, 0, 0, 0) and not err
+        cases += 1
+    environment = {k: v for k, v in os.environ.items() if k not in ("HOME", "XDG_CACHE_HOME")}
+    clean = subprocess.run([str(BIN), "--clear-cache"], capture_output=True, env=environment)
+    assert clean.returncode == 1 and b"--cache-dir" in clean.stderr
+    return cases + 1
 
 
 def main():
@@ -96,21 +143,25 @@ def main():
         for _ in range(2):
             data, _, err = run([flag, "--grid", fixture])
             assert data == expected and err == expected_err
-        for path in namespace.glob("*.kty"):
+        for path in records(namespace):
             payload = bytearray(path.read_bytes())
             payload[-1] ^= 1
             path.write_bytes(payload)
         data, stats, err = run([flag, "--grid", fixture])
         assert data == expected and err == expected_err and stats[3] > 0
         cases += 1
-        # A locked cache never stalls previews, and clear reports failure.
+        # A locked cache never stalls previews: hits need no lock, misses skip
+        # the write, and clear reports failure.
+        run([flag, "--grid", many])
         with (namespace / "lock").open("rb") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             data, stats, err = run([flag, "--grid", many])
-            assert data == uncached and not err and stats == (0, 40, 0, 80)
+            assert data == uncached and not err and stats == (40, 0, 0, 0)
+            data, stats, err = run([flag, "--grid", "--thumbnail-size=2", many])
+            assert len(images(data)) == 40 and not err and stats == (0, 40, 0, 40), stats
             assert clear(cache).returncode == 1
         cases += 1
-        # Concurrent fresh processes contend for the same slots and staging file.
+        # Concurrent fresh processes contend for the same record and staging file.
         assert clear(cache).returncode == 0
         with ThreadPoolExecutor(max_workers=8) as pool:
             results = list(pool.map(lambda _: run([flag, "--grid", many]), range(16)))
@@ -119,7 +170,7 @@ def main():
         _, stats, err = run([flag, "--grid", many])
         assert not err and stats == (40, 0, 0, 0)
         assert not (namespace / "staging.tmp").exists()
-        assert len(list(namespace.iterdir())) == 2
+        assert len(records(namespace)) == 1
         cases += 1
         # Replacing a previously previewable source with a FIFO/oversized source
         # must fail safely before touching cache; all names still appear.
@@ -149,6 +200,7 @@ def main():
         marker.write_text("unrelated")
         assert clear(cache).returncode == 0
         assert {p.name for p in namespace.iterdir()} == {"lock", "keep"}
+        cases += check_default_location(root)
         assert marker.read_text() == "unrelated"
         assert clear(root / "missing").returncode == 0 and not (root / "missing").exists()
         cases += 1

@@ -30,8 +30,8 @@ is required; on macOS, previews of HEIC, AVIF, TIFF, RAW and similar formats use
 the ImageIO framework that ships with the system. Archives include help, usage and
 compiler/target information.
 
-Removing that binary uninstalls it. Explicitly configured thumbnail caches are
-independent; `lsa --cache-dir=PATH --clear-cache` clears one selected cache.
+Run `lsa --clear-cache` before removing the binary to delete cached thumbnails (add
+`--cache-dir=PATH` for a cache you moved); nothing else is left behind.
 Releases do not yet include developer signing or notarization.
 
 ## Local builds and packages

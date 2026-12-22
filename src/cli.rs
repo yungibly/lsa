@@ -1,3 +1,4 @@
+use crate::cache::Location;
 use std::{ffi::OsString, path::PathBuf, time::Duration};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -205,9 +206,10 @@ Images:
   --preview-time=SECONDS|none
                         Longest wait for previews (default 2); names of the
                         remaining entries follow as text
-  --cache-dir=PATH      Opt-in, bounded thumbnail cache (also accepts a space)
-  --no-cache            Disable caching regardless of option order
-  --clear-cache         Clear the selected cache and exit; requires --cache-dir
+  --cache-dir=PATH      Keep the thumbnail cache here instead of the user cache
+                        directory (at most 128 MiB either way)
+  --no-cache            Neither read nor write cached thumbnails
+  --clear-cache         Delete cached thumbnails and exit
   --cache-stats         Report cache counters to stderr
   --diagnose            Explain each layout without decoding or accessing cache
   --help / --version    Show help / version
@@ -306,8 +308,12 @@ impl Options {
             (false, false) => None,
         }
     }
-    pub fn cache_path(&self) -> Option<&std::path::Path> {
-        self.cache_dir.as_deref().filter(|_| !self.no_cache)
+    pub fn cache_location(&self) -> Location<'_> {
+        match &self.cache_dir {
+            _ if self.no_cache => Location::Off,
+            Some(path) => Location::At(path),
+            None => Location::Default,
+        }
     }
     pub fn needs_metadata(&self) -> bool {
         self.long || self.inode || self.blocks || matches!(self.sort, Sort::Time | Sort::Size)
@@ -615,10 +621,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, String
             }
         }
     }
-    if opts.clear_cache
-        && (opts.cache_dir.is_none() || opts.no_cache || opts.diagnose || !opts.paths.is_empty())
-    {
-        return Err("--clear-cache requires --cache-dir and cannot combine with paths, --no-cache, or --diagnose".into());
+    if opts.clear_cache && (opts.no_cache || opts.diagnose || !opts.paths.is_empty()) {
+        return Err("--clear-cache cannot combine with paths, --no-cache, or --diagnose".into());
     }
     if opts.paths.is_empty() && !opts.clear_cache {
         opts.paths.push(".".into());
@@ -941,20 +945,30 @@ mod tests {
         );
     }
     #[test]
-    fn cache_controls_are_explicit_and_disable_wins() {
-        assert!(args(&[]).unwrap().cache_path().is_none());
+    fn cache_defaults_to_the_user_directory_and_disable_wins() {
+        assert_eq!(args(&[]).unwrap().cache_location(), Location::Default);
+        assert_eq!(
+            args(&["--cache-dir=local"]).unwrap().cache_location(),
+            Location::At("local".as_ref())
+        );
         for flags in [
             vec!["--cache-dir=local", "--no-cache"],
             vec!["--no-cache", "--cache-dir", "local"],
+            vec!["--no-cache"],
         ] {
-            assert!(args(&flags).unwrap().cache_path().is_none());
+            assert_eq!(args(&flags).unwrap().cache_location(), Location::Off);
         }
-        let o = args(&["--clear-cache", "--cache-dir=local"]).unwrap();
-        assert!(o.clear_cache && o.paths.is_empty());
+        for flags in [
+            &["--clear-cache", "--cache-dir=local"][..],
+            &["--clear-cache"],
+        ] {
+            let o = args(flags).unwrap();
+            assert!(o.clear_cache && o.paths.is_empty());
+        }
         for flags in [
             vec!["--cache-dir"],
             vec!["--cache-dir="],
-            vec!["--clear-cache"],
+            vec!["--clear-cache", "some-path"],
             vec!["--clear-cache", "--cache-dir=x", "--no-cache"],
             vec!["--clear-cache", "--cache-dir=x", "--diagnose"],
             vec!["--clear-cache", "--cache-dir=x", "some-path"],

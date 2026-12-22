@@ -13,6 +13,10 @@ Previews
   without an embedded thumbnail now preview instead of showing an error tile.
 - `--preview-time=SECONDS|none` limits how long a listing waits for previews
   (default 2 seconds in total). Remaining names follow as text.
+- Thumbnails are now cached by default in `~/.cache/lsa` (`~/Library/Caches/lsa`
+  on macOS), private to you and capped at 128 MiB. Repeat listings skip decoding,
+  and large galleries no longer evict their own entries. `--no-cache` skips the
+  cache; `--clear-cache` empties it.
 
 ## v0.8.0 — 2026-12-18
 

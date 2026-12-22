@@ -483,7 +483,7 @@ pub fn write<W: Write>(
     let mut mini = None;
     let mut jobs = Vec::new();
     let mut attempts = Vec::new();
-    let mut none = crate::cache::Cache::new(None);
+    let mut none = crate::cache::Cache::new(crate::cache::Location::Off);
     let mut unlimited = preview::Budget::new(0, None);
     let (cache, mut art, budget) = match previews {
         Some(Previews {
