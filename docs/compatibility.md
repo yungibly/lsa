@@ -38,6 +38,25 @@ Not enabled: Contour (0.8.0 rejects `o=z`; revisit at 0.9), VS Code (images are 
 default and nothing reveals the setting), and Alacritty, foot, Windows Terminal, VTE
 terminals (GNOME Terminal, Ptyxis), mintty and Zed, where no Kitty graphics were found.
 
+### v0.9.0 hosted results (2026-12-22)
+
+- [PR 14](https://github.com/yungibly/lsa/pull/14) (`039e505`) merged after all
+  five CI jobs passed. The tag points to its merge commit `56abf30`.
+- All eleven [release jobs](https://github.com/yungibly/lsa/actions/runs/50961671352)
+  passed on the first attempt: tests on native ARM64/x86-64 macOS and musl Linux,
+  Homebrew installs on Apple Silicon, Intel Mac and Linux, and the tap update.
+  The macOS jobs include the video and PDF tests.
+- Peak memory at 8, 24 and 72 previews is flat to 0.3 MiB on every platform:
+  about 27.4 MiB on Apple Silicon and 22-23 MiB elsewhere.
+- The four public archives match `SHA256SUMS` and the formula the release job
+  pushed. The public x86-64 Linux binary reports `lsa 0.9.0` and lists correctly.
+- Nothing here shows how images look in a real terminal.
+- Added after the release: a unit test that files iCloud has not downloaded are never
+  read. Only the macOS kernel can mark a file that way, so the test supplies the flag.
+  Its value and when downloads start were checked against Apple's
+  [TN3150](https://developer.apple.com/documentation/technotes/tn3150-getting-ready-for-data-less-files)
+  and XNU source. Not tried with real iCloud files; the user rarely uses iCloud.
+
 ### v0.8.0 user confirmation (2026-12-22)
 
 The user reported the pending visual checks as all good. Which items, terminals,
