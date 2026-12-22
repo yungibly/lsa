@@ -118,6 +118,41 @@ fn sizes_times_reverse_and_long_symlinks() {
 }
 
 #[test]
+fn extension_order_and_ignored_patterns() {
+    let f = Fixture::new();
+    for name in [
+        "b.txt", "a2.PNG", "a10.png", "Makefile", ".env", "z.d", "main.o",
+    ] {
+        f.touch(name, b"");
+    }
+    fs::create_dir(f.0.join("lib.d")).unwrap();
+    f.touch("lib.d/inner.o", b"");
+    f.touch("lib.d/inner.c", b"");
+    // No extension first, then extensions and names in natural order.
+    assert_eq!(
+        f.run(&["-X"]).stdout,
+        b"Makefile\nlib.d/\nz.d\nmain.o\na2.PNG\na10.png\nb.txt\n"
+    );
+    assert_eq!(
+        f.run(&["-Xr", "--dirs-first", "-I", "*.[pP]*"]).stdout,
+        b"lib.d/\nb.txt\nmain.o\nz.d\nMakefile\n"
+    );
+    // Wildcards keep hidden names, and patterns apply at every depth.
+    assert_eq!(
+        f.run(&["-AR", "-I", "*.o", "--ignore=*.[tpP]*", "-I?.d"])
+            .stdout,
+        b".:\n.env\nlib.d/\nMakefile\n\n./lib.d:\ninner.c\n".as_slice()
+    );
+    assert_eq!(f.run(&["-R", "-Ilib.d", "-I*.*"]).stdout, b".:\nMakefile\n");
+    assert_eq!(f.run(&["-a", "-I.*", "-I*.*"]).stdout, b"Makefile\n");
+    // Names given explicitly are always listed.
+    assert_eq!(
+        f.run(&["-I*", "main.o", "lib.d"]).stdout,
+        b"main.o\n\nlib.d:\n"
+    );
+}
+
+#[test]
 fn directories_first_preserves_groups_under_reverse_and_other_sorts() {
     let f = Fixture::new();
     fs::create_dir(f.0.join("b-dir")).unwrap();

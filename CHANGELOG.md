@@ -4,6 +4,36 @@ User-facing changes per release. The release workflow publishes each version's
 section as its GitHub release notes. Measurements and their conditions are in
 [benchmarks/README.md](benchmarks/README.md).
 
+## v0.9.0 — 2026-12-22
+
+**Photo folders open quickly, and stay quick.** Previews are cached by default,
+large JPEGs decode faster, and more terminals show images.
+
+Previews
+
+- Large JPEGs preview about 4.5 times faster on Linux: thumbnails come from the
+  JPEG's own 1/8-scale data instead of decoding every pixel. Photos above 16 MP
+  without an embedded thumbnail now preview instead of showing an error tile, and
+  a gallery of 12 MP photos needs 21 MiB of memory instead of 150 MiB.
+- `--preview-time=SECONDS|none` limits how long a listing waits for previews
+  (default 2 seconds in total). Remaining names follow as text, and unfinished
+  decodes stop instead of holding the prompt.
+- Thumbnails are now cached by default in `~/.cache/lsa` (`~/Library/Caches/lsa`
+  on macOS), private to you and capped at 128 MiB. Repeat listings skip decoding,
+  and large galleries no longer evict their own entries. `--no-cache` skips the
+  cache; `--clear-cache` empties it.
+- Images appear automatically in WezTerm, iTerm2, Konsole, Warp, Rio and Kaku, in
+  versions whose Kitty graphics support covers what lsa sends. Terminals inside
+  Neovim, Vim, Emacs and JetBrains IDEs no longer inherit graphics by mistake.
+- Videos and PDFs preview: with system frameworks on macOS (PDF, MP4, MOV, M4V),
+  and from thumbnails your file manager already made on Linux.
+- On macOS, previews no longer download files that exist only in iCloud.
+
+Listings
+
+- `-X` / `--sort=extension` sorts by extension.
+- `-I PATTERN` / `--ignore=PATTERN` leaves out matching names.
+
 ## v0.8.0 — 2026-12-18
 
 **Faster listings, faster previews, cache v4, readable ACLs and correctness fixes.**

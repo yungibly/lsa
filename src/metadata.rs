@@ -4,7 +4,7 @@ use crate::{
     display::{escape, write_spaces},
     entry::{Details, Entry, Kind},
     kitty, pool,
-    preview::{self, Previews},
+    preview::{self, Failure, Previews},
     style::Style,
 };
 use std::{
@@ -13,7 +13,6 @@ use std::{
     io::{self, Write},
     os::fd::AsRawFd,
     path::Path,
-    sync::Mutex,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -483,8 +482,9 @@ pub fn write<W: Write>(
     let mut mini = None;
     let mut jobs = Vec::new();
     let mut attempts = Vec::new();
-    let mut none = crate::cache::Cache::new(None);
-    let (cache, mut art) = match previews {
+    let none = crate::cache::Cache::new(crate::cache::Location::Off, None);
+    let mut unlimited = preview::Budget::new(0, None);
+    let (cache, mut art, budget) = match previews {
         Some(Previews {
             term,
             budget,
@@ -494,8 +494,7 @@ pub fn write<W: Write>(
             if term.kitty
                 && term.rows >= 3
                 && term.cols >= metadata_width + 4 + 12
-                && budget.attempts_left > 0
-                && entries.iter().any(Entry::candidate)
+                && entries.iter().any(|entry| budget.allows(entry))
             {
                 let w = f64::from(term.cell_width) * 3.0;
                 let h = f64::from(term.cell_height);
@@ -509,7 +508,7 @@ pub fn write<W: Write>(
                 let bytes = kitty::byte_len(w, h, 3, 1);
                 attempts.resize(entries.len(), false);
                 for (attempt, entry) in attempts.iter_mut().zip(entries) {
-                    if entry.candidate() && budget.begin(bytes) {
+                    if budget.begin(entry, bytes) {
                         budget.placed(bytes);
                         *attempt = true;
                         jobs.push(preview::Job {
@@ -521,14 +520,14 @@ pub fn write<W: Write>(
                 }
                 mini = Some((w, h));
             }
-            (cache, Some(art))
+            (cache, Some(art), budget)
         }
-        None => (&mut none, None),
+        None => (&none, None, &mut unlimited),
     };
     let mut write_row = |out: &mut W,
                          row: usize,
                          entry: &Entry,
-                         image: Option<Result<kitty::Payload, ()>>,
+                         image: Option<Result<kitty::Payload, Failure>>,
                          art: &mut Option<&mut preview::Artwork>|
      -> io::Result<()> {
         if image.is_some() {
@@ -579,10 +578,10 @@ pub fn write<W: Write>(
             out.write_all(b" ")?;
         }
         if let Some((w, h)) = mini {
-            if let Some(image) = image {
+            if let Some(image) = image.filter(|i| !matches!(i, Err(Failure::Unavailable))) {
                 match &image {
                     Ok(payload) => payload.write(out, 3, 1)?,
-                    Err(()) => art
+                    Err(_) => art
                         .as_deref_mut()
                         .expect("previews supply artwork")
                         .get(Icon::Error, w, h, style.color)
@@ -634,27 +633,23 @@ pub fn write<W: Write>(
         }
         return Ok(());
     }
-    let cache = Mutex::new(cache);
     preview::decoding(&jobs, || {
         pool::ordered(
             &jobs,
             pool::workers(),
-            |job| preview::decode(job, &cache),
+            |job| preview::decode(job, cache),
             |results| -> io::Result<()> {
                 for (row, entry) in entries.iter().enumerate() {
-                    // Some(Err) marks a failed preview, drawn with shared error art.
-                    let image = if attempts[row] {
-                        // Show finished lines while a slow source decodes.
-                        if !results.is_ready() {
-                            out.flush()?;
-                        }
-                        Some(results.next().unwrap_or(Err(())))
+                    // Broken previews get shared error art, unavailable ones an icon.
+                    let image = if attempts[row] && !budget.out_of_time() {
+                        Some(budget.take(results, out)?)
                     } else {
                         None
                     };
                     write_row(out, row, entry, image, &mut art)?;
                 }
-                Ok(())
+                // Shown before waiting for running decodes to give up.
+                out.flush()
             },
         )
     })

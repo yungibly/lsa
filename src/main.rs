@@ -10,11 +10,16 @@ mod filetype;
 mod grid;
 #[cfg(target_os = "macos")]
 mod imageio;
+mod jpeg;
 mod kitty;
 mod layout;
 mod metadata;
 mod pool;
+#[cfg(target_os = "macos")]
+mod poster;
 mod preview;
+#[cfg(not(target_os = "macos"))]
+mod shared_thumbs;
 mod sort;
 mod style;
 mod svg;
@@ -70,7 +75,14 @@ fn run<W: Write>(opts: &cli::Options, out: &mut W) -> io::Result<u8> {
         return Ok(0);
     }
     if opts.clear_cache {
-        return match cache::clear(opts.cache_dir.as_deref().unwrap()) {
+        let Some(path) = opts.cache_dir.clone().or_else(cache::default_directory) else {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "lsa: cache clear: no user cache directory; choose one with --cache-dir"
+            );
+            return Ok(1);
+        };
+        return match cache::clear(&path) {
             Ok(()) => {
                 writeln!(out, "Thumbnail cache cleared.")?;
                 Ok(0)
@@ -87,9 +99,14 @@ fn run<W: Write>(opts: &cli::Options, out: &mut W) -> io::Result<u8> {
         let _ = writeln!(io::stderr().lock(), "lsa: {notice}");
     }
     if opts.diagnose {
+        let cache_directory = match opts.cache_location() {
+            cache::Location::Off => None,
+            cache::Location::At(path) => Some(path.to_owned()),
+            cache::Location::Default => cache::default_directory(),
+        };
         writeln!(
             out,
-            "stdout_tty={}\nterminal={}\nversion={}\ngeometry={}x{}\ncell_pixels={}x{}{}\nkitty={}\nreason={}\npreview_attempts={}\nimage_output_limit={}\nimage_placement_limit={}\ninput_limit={}\npixel_limit={}\ndecoder_alloc_limit={} (best effort)\ndecode_workers={}\nsystem_decoder={}\ncache={}\nterminal_validation=see docs/compatibility.md",
+            "stdout_tty={}\nterminal={}\nversion={}\ngeometry={}x{}\ncell_pixels={}x{}{}\nkitty={}\nreason={}\npreview_attempts={}\npreview_seconds={}\nimage_output_limit={}\nimage_placement_limit={}\ninput_limit={}\npixel_limit={}\ndecoder_alloc_limit={} (best effort)\ndecode_workers={}\nsystem_decoder={}\ncache={}\nterminal_validation=see docs/compatibility.md",
             term.tty,
             term.name,
             term.version,
@@ -105,6 +122,8 @@ fn run<W: Write>(opts: &cli::Options, out: &mut W) -> io::Result<u8> {
             term.kitty,
             term.reason,
             opts.preview_limit,
+            opts.preview_time
+                .map_or_else(|| "none".into(), |t| t.as_secs_f64().to_string()),
             preview::OUTPUT_LIMIT,
             preview::PLACEMENT_LIMIT,
             preview::INPUT_LIMIT,
@@ -116,27 +135,26 @@ fn run<W: Write>(opts: &cli::Options, out: &mut W) -> io::Result<u8> {
             } else {
                 "none"
             },
-            if opts.cache_path().is_some() {
-                "opt-in (not accessed by diagnose)"
-            } else {
-                "off"
+            match (opts.cache_location(), &cache_directory) {
+                (_, None) => "off",
+                (cache::Location::Default, _) => "user cache directory (not accessed by diagnose)",
+                _ => "selected directory (not accessed by diagnose)",
             }
         )?;
-        if let Some(path) = opts.cache_path() {
+        if let Some(path) = cache_directory {
             writeln!(
                 out,
-                "cache_directory={}\ncache_namespace={}\ncache_slots={}\ncache_file_bytes_limit={}",
+                "cache_directory={}\ncache_namespace={}\ncache_file_bytes_limit={}",
                 display::escape(path.as_os_str()),
                 cache::NAMESPACE,
-                cache::SLOTS,
                 cache::STORAGE_LIMIT
             )?;
         }
     }
     let mut failed = false;
     let mut printed = false;
-    let mut budget = preview::Budget::new(opts.preview_limit);
-    let mut cache = cache::Cache::new(opts.cache_path());
+    let mut budget = preview::Budget::new(opts.preview_limit, opts.preview_time);
+    let cache = cache::Cache::new(opts.cache_location(), opts.preview_time);
     let mut art = preview::Artwork::default();
     let mut owners = metadata::FormatCache::default();
     let mut explained = opts.layout_notice().is_some();
@@ -199,7 +217,7 @@ fn run<W: Write>(opts: &cli::Options, out: &mut W) -> io::Result<u8> {
                 preview::Previews {
                     term: &term,
                     budget: &mut budget,
-                    cache: &mut cache,
+                    cache: &cache,
                     art: &mut art,
                 },
             ),
@@ -221,7 +239,7 @@ fn run<W: Write>(opts: &cli::Options, out: &mut W) -> io::Result<u8> {
                 Some(preview::Previews {
                     term: &term,
                     budget: &mut budget,
-                    cache: &mut cache,
+                    cache: &cache,
                     art: &mut art,
                 }),
             ),
@@ -361,7 +379,7 @@ fn run<W: Write>(opts: &cli::Options, out: &mut W) -> io::Result<u8> {
     }
     if opts.cache_stats {
         out.flush()?;
-        let stats = &cache.stats;
+        let stats = cache.stats();
         let _ = writeln!(
             io::stderr().lock(),
             "lsa: cache: {} hits, {} misses, {} writes, {} errors",

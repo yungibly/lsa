@@ -4,14 +4,13 @@ use crate::{
     display::{wrap, write_spaces},
     entry::{Details, Entry},
     kitty, pool,
-    preview::{self, Previews},
+    preview::{self, Failure, Previews},
     style::Style,
     terminal::Terminal,
 };
 use std::{
     io::{self, Write},
     path::Path,
-    sync::Mutex,
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -93,7 +92,7 @@ pub fn write(
             break;
         }
         for entry in row {
-            let attempt = entry.candidate() && budget.begin(bytes);
+            let attempt = budget.begin(entry, bytes);
             if attempt {
                 jobs.push(preview::Job {
                     path: entry.path(dir),
@@ -107,14 +106,20 @@ pub fn write(
         drawn += row.len();
     }
     let dir_style = style.for_dir(dir);
-    let cache = Mutex::new(cache);
     preview::decoding(&jobs, || {
         pool::ordered(
             &jobs,
             pool::workers(),
-            |job| preview::decode(job, &cache),
+            |job| preview::decode(job, cache),
             |results| -> io::Result<()> {
+                let mut shown = 0;
                 for (row_index, row) in entries[..drawn].chunks(columns).enumerate() {
+                    // A row keeps ordinary artwork for what did not arrive in time;
+                    // text takes over from the next one.
+                    if budget.out_of_time() {
+                        break;
+                    }
+                    shown += row.len();
                     // Reserve the image area AND a label line before placing images.
                     // This scrolls first, so a placement never extends below the
                     // visible screen.
@@ -124,18 +129,20 @@ pub fn write(
                     for (column, entry) in row.iter().enumerate() {
                         // Stay below the row while waiting for a decode, so
                         // interrupting a slow input leaves the cursor clear of images
-                        // already emitted. Only flush before blocking on a worker.
+                        // already emitted.
                         let decoded;
                         let image = if attempts[row_index * columns + column] {
-                            if !results.is_ready() {
-                                out.flush()?;
-                            }
-                            match results.next() {
-                                Some(Ok(payload)) => {
+                            match budget.take(results, out)? {
+                                Ok(payload) => {
                                     decoded = payload;
                                     &decoded
                                 }
-                                _ => art.get(Icon::Error, width, height, style.color),
+                                Err(Failure::Unavailable) => {
+                                    art.get(entry.artwork(), width, height, style.color)
+                                }
+                                Err(Failure::Broken) => {
+                                    art.get(Icon::Error, width, height, style.color)
+                                }
                             }
                         } else {
                             art.get(entry.artwork(), width, height, style.color)
@@ -165,12 +172,14 @@ pub fn write(
                 }
                 // Once a budget is spent, remaining names continue the gallery's
                 // across-the-row order as compact text.
-                let remaining = &entries[drawn..];
+                let remaining = &entries[shown..];
                 if remaining.is_empty() {
                     return Ok(());
                 }
                 columns::Plan::across(remaining, details, term.cols, style)
-                    .write(out, dir, remaining, details, style)
+                    .write(out, dir, remaining, details, style)?;
+                // Shown before waiting for running decodes to give up.
+                out.flush()
             },
         )
     })

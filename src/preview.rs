@@ -1,15 +1,18 @@
 use crate::{
     artwork::Icon,
     cache::{Cache, Key},
+    entry::Entry,
+    filetype::External,
     kitty::Payload,
+    pool::{Next, Results},
 };
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits, RgbaImage, metadata::Orientation};
 use std::{
     fs::{self, OpenOptions},
-    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    sync::{Mutex, PoisonError},
+    time::{Duration, Instant},
 };
 
 pub const INPUT_LIMIT: u64 = 32 * 1024 * 1024;
@@ -25,7 +28,7 @@ pub const PLACEMENT_LIMIT: usize = 4096;
 pub struct Previews<'a, 'cache> {
     pub term: &'a crate::terminal::Terminal,
     pub budget: &'a mut Budget,
-    pub cache: &'a mut Cache<'cache>,
+    pub cache: &'a Cache<'cache>,
     pub art: &'a mut Artwork,
 }
 
@@ -49,18 +52,107 @@ impl Artwork {
     }
 }
 
+/// When decoding must stop, for the whole process: once a listing has run out of
+/// time, no preview is wanted any more.
+mod deadline {
+    use std::{
+        sync::{
+            OnceLock,
+            atomic::{AtomicU64, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+
+    const NEVER: u64 = u64::MAX;
+    /// Nanoseconds after `epoch`.
+    static AT: AtomicU64 = AtomicU64::new(NEVER);
+
+    fn now() -> Duration {
+        static EPOCH: OnceLock<Instant> = OnceLock::new();
+        EPOCH.get_or_init(Instant::now).elapsed()
+    }
+    pub fn set(left: Duration) {
+        AT.store((now() + left).as_nanos() as u64, Ordering::Relaxed);
+    }
+    pub fn clear() {
+        AT.store(NEVER, Ordering::Relaxed);
+    }
+    pub fn passed() -> bool {
+        let at = AT.load(Ordering::Relaxed);
+        at != NEVER && now().as_nanos() as u64 >= at
+    }
+}
+
+/// Whether a running decode should give up. Checked wherever one reads its source
+/// or loops over it, so that only system decoders can overrun, and only briefly.
+pub fn expired() -> bool {
+    deadline::passed()
+}
+
 pub struct Budget {
     pub attempts_left: usize,
+    /// Videos and PDFs count separately: most may turn out to have no picture,
+    /// which must not cost the images around them theirs.
+    pub externals_left: usize,
     pub bytes_left: usize,
     pub placements_left: usize,
+    /// How much longer output may wait for previews; `None` is unlimited.
+    time_left: Option<Duration>,
 }
 impl Budget {
-    pub fn new(attempts: usize) -> Self {
+    pub fn new(attempts: usize, time: Option<Duration>) -> Self {
         Self {
             attempts_left: attempts,
+            externals_left: attempts,
             bytes_left: OUTPUT_LIMIT,
             placements_left: PLACEMENT_LIMIT,
+            time_left: time,
         }
+    }
+    /// Take the next decoded preview, charging only the time output is held up
+    /// for it: slow terminals and other listing work do not shorten galleries.
+    /// Once time is up this returns only what is already finished.
+    pub fn take<J, W: Fn(&J) -> Result<Payload, Failure> + Sync>(
+        &mut self,
+        results: &mut Results<'_, J, Result<Payload, Failure>, W>,
+        out: &mut impl Write,
+    ) -> io::Result<Result<Payload, Failure>> {
+        if self.out_of_time() && results.is_inline() {
+            return Ok(Err(Failure::Unavailable));
+        }
+        // Show what is finished before blocking on a worker.
+        if !results.is_ready() {
+            out.flush()?;
+        }
+        let start = Instant::now();
+        // An inline job runs during this call and has to stop itself.
+        if let (true, Some(left)) = (results.is_inline(), self.time_left) {
+            deadline::set(left);
+        }
+        let result = results.next(self.time_left);
+        if let Some(left) = &mut self.time_left
+            && !left.is_zero()
+        {
+            *left = left.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                // Later listings start no previews either, and running decodes
+                // give up instead of holding the prompt.
+                self.attempts_left = 0;
+                self.externals_left = 0;
+                results.stop();
+                deadline::set(Duration::ZERO);
+            } else {
+                deadline::clear();
+            }
+        }
+        Ok(match result {
+            Next::Done(result) => result,
+            Next::Panicked => Err(Failure::Broken),
+            Next::TimedOut => Err(Failure::Unavailable),
+        })
+    }
+    pub fn out_of_time(&self) -> bool {
+        self.time_left.is_some_and(|left| left.is_zero())
     }
     pub fn can_draw(&self, bytes: usize) -> bool {
         self.placements_left > 0 && bytes <= self.bytes_left
@@ -69,15 +161,47 @@ impl Budget {
         self.bytes_left -= bytes;
         self.placements_left -= 1;
     }
-    pub fn begin(&mut self, bytes: usize) -> bool {
-        if self.attempts_left == 0 || !self.can_draw(bytes) {
-            false
+    /// Whether an entry could still have a preview attempted.
+    pub fn allows(&self, entry: &Entry) -> bool {
+        let left = if entry.candidate() {
+            self.attempts_left
         } else {
-            self.attempts_left -= 1;
-            true
+            self.externals_left
+        };
+        left > 0 && entry.previewable()
+    }
+    pub fn begin(&mut self, entry: &Entry, bytes: usize) -> bool {
+        if !self.allows(entry) || !self.can_draw(bytes) {
+            return false;
         }
+        if entry.candidate() {
+            self.attempts_left -= 1;
+        } else {
+            self.externals_left -= 1;
+        }
+        true
     }
 }
+
+/// Why an attempted preview has no picture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Failure {
+    /// The image could not be read or decoded.
+    Broken,
+    /// Nothing is wrong with the file: a video or PDF the system has no picture
+    /// of, a cloud file not on this disk, or time ran out. It keeps its ordinary
+    /// artwork.
+    Unavailable,
+}
+
+#[derive(Debug)]
+struct Unavailable(&'static str);
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for Unavailable {}
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -91,12 +215,15 @@ pub struct Job {
 }
 
 /// Run preview workers for `jobs`, keeping system framework diagnostics out of
-/// the terminal while any job decodes through macOS ImageIO.
+/// the terminal while any job decodes through a macOS framework.
 pub fn decoding<R>(jobs: &[Job], work: impl FnOnce() -> R) -> R {
     #[cfg(target_os = "macos")]
     let _quiet = jobs
         .iter()
-        .any(|job| crate::filetype::system_decoder(&job.path))
+        .any(|job| {
+            crate::filetype::system_decoder(&job.path)
+                || crate::filetype::external_preview(&job.path).is_some()
+        })
         .then(crate::imageio::QuietStderr::new);
     #[cfg(not(target_os = "macos"))]
     let _ = jobs;
@@ -104,9 +231,72 @@ pub fn decoding<R>(jobs: &[Job], work: impl FnOnce() -> R) -> R {
 }
 
 /// Decode and compress a job's thumbnail. Cache hits return the compressed
-/// Kitty payload directly with no re-compression. Failures become error artwork.
-pub fn decode(job: &Job, cache: &Mutex<&mut Cache<'_>>) -> Result<Payload, ()> {
-    load_payload_shared(&job.path, job.width, job.height, cache).map_err(|_| ())
+/// Kitty payload directly with no re-compression.
+pub fn decode(job: &Job, cache: &Cache<'_>) -> Result<Payload, Failure> {
+    load_payload_shared(&job.path, job.width, job.height, cache).map_err(|error| {
+        // A video that cannot be read has always looked like any other.
+        let external = crate::filetype::external_preview(&job.path).is_some();
+        if external || error.is::<Unavailable>() || expired() {
+            Failure::Unavailable
+        } else {
+            Failure::Broken
+        }
+    })
+}
+
+/// Whether videos and PDFs can have previews at all on this system.
+pub fn externals_available() -> bool {
+    #[cfg(target_os = "macos")]
+    return true;
+    #[cfg(not(target_os = "macos"))]
+    crate::shared_thumbs::available()
+}
+
+/// A picture of a video or PDF: from system frameworks on macOS, elsewhere one
+/// that a file manager already made.
+fn decode_external(
+    kind: External,
+    path: &Path,
+    file: &fs::File,
+    meta: &fs::Metadata,
+    width: u32,
+    height: u32,
+) -> Result<RgbaImage, Unavailable> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = meta;
+        let still = match kind {
+            External::Pdf => crate::poster::pdf(file, width, height),
+            External::Video => crate::poster::video(path, file, width, height),
+        }
+        .map_err(Unavailable)?;
+        let (w, h) = still.dimensions();
+        Ok(canvas_premultiplied(w, h, still.as_raw(), width, height))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (kind, file);
+        let mut thumb = crate::shared_thumbs::find(path, meta, width, height)
+            .ok_or(Unavailable("no desktop thumbnail"))?;
+        let unusable = |_| Unavailable("unusable desktop thumbnail");
+        let len = thumb.metadata().map_err(unusable)?.len();
+        decode_file(&mut thumb, len, width, height, false)
+            .map_err(|_| Unavailable("unusable desktop thumbnail"))
+    }
+}
+
+/// Reading a cloud file that is not on this disk would download all of it.
+fn downloaded(meta: &fs::Metadata) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        const SF_DATALESS: u32 = 0x4000_0000; // sys/stat.h
+        std::os::macos::fs::MetadataExt::st_flags(meta) & SF_DATALESS == 0
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = meta;
+        true
+    }
 }
 
 #[cfg(test)]
@@ -114,21 +304,18 @@ pub fn load(
     path: &Path,
     width: u32,
     height: u32,
-    cache: &mut Cache<'_>,
+    cache: &Cache<'_>,
 ) -> Result<RgbaImage, Box<dyn std::error::Error>> {
-    let payload = load_payload_shared(path, width, height, &Mutex::new(cache))?;
+    let payload = load_payload_shared(path, width, height, cache)?;
     Ok(payload.to_rgba()?)
 }
 
-/// As [`load`], for workers sharing one invocation cache. The lock covers only
-/// cache lookups and insertions, never source reads, decoding, or compression.
 pub fn load_payload_shared(
     path: &Path,
     width: u32,
     height: u32,
-    cache: &Mutex<&mut Cache<'_>>,
+    cache: &Cache<'_>,
 ) -> Result<Payload, Box<dyn std::error::Error>> {
-    let cache = || cache.lock().unwrap_or_else(PoisonError::into_inner);
     if width == 0 || height == 0 || width > 320 || height > 240 {
         return Err(invalid("invalid thumbnail size").into());
     }
@@ -143,7 +330,11 @@ pub fn load_payload_shared(
         .open(path)?;
     let meta = file.metadata()?;
     let system = crate::filetype::system_decoder(path);
-    let limit = if system {
+    let external = crate::filetype::external_preview(path);
+    let limit = if external.is_some() {
+        // Never read whole: videos by index, PDFs with their own limit.
+        u64::MAX
+    } else if system {
         SYSTEM_INPUT_LIMIT
     } else {
         INPUT_LIMIT
@@ -153,20 +344,32 @@ pub fn load_payload_shared(
     }
     // Open/validate the source even on hits: unreadable, replaced, oversized, or
     // special files must not acquire a preview merely because storage is warm.
-    let key = cache().enabled().then(|| Key::new(&meta, width, height));
-    let hit = key.as_ref().and_then(|key| cache().get(key));
+    // Elsewhere than on macOS, external previews come from a cache already.
+    let cached = external.is_none() || cfg!(target_os = "macos");
+    let key = (cached && cache.enabled()).then(|| Key::new(&meta, width, height));
+    let hit = key.as_ref().and_then(|key| cache.get(key));
     if let (Some(key), Some(payload)) = (&key, hit) {
         if *key != Key::new(&file.metadata()?, width, height) {
             return Err(invalid("source changed during cache lookup").into());
         }
         return Ok(payload);
     }
-    let image = decode_file(&mut file, meta.len(), width, height, system)?;
+    if !downloaded(&meta) {
+        return Err(Unavailable("not downloaded").into());
+    }
+    let image = match external {
+        Some(kind) => decode_external(kind, path, &file, &meta, width, height)?,
+        None => decode_file(&mut file, meta.len(), width, height, system)?,
+    };
+    // System decoders may present a source cut off by the deadline as complete.
+    if expired() {
+        return Err(Unavailable("out of time").into());
+    }
     let payload = Payload::new(image);
     if let Some(key) = key
         && key == Key::new(&file.metadata()?, width, height)
     {
-        cache().put(&key, &payload);
+        cache.put(&key, &payload);
     }
     Ok(payload)
 }
@@ -191,13 +394,16 @@ fn decode_file(
             Err(_) => {}
         }
     }
-    // On platforms without ImageIO, try an embedded JPEG EXIF thumbnail before
-    // decoding a full multi-megapixel source. Always rewind before fallback.
+    // Without ImageIO, prefer a camera JPEG's embedded thumbnail, then the
+    // JPEG's own 1/8-scale data, over decoding every pixel. Both decline
+    // sources they cannot represent well; always rewind before the next step.
     if !system {
-        if let Some(image) = try_exif_thumbnail(file, len, width, height) {
-            return Ok(image);
+        for attempt in [try_exif_thumbnail, try_reduced_jpeg] {
+            if let Some(image) = attempt(file, len, width, height) {
+                return Ok(image);
+            }
+            file.seek(SeekFrom::Start(0))?;
         }
-        file.seek(SeekFrom::Start(0))?;
     }
     // ImageIO reads with pread, leaving this descriptor's offset at the start.
     let source = Bounded {
@@ -208,21 +414,52 @@ fn decode_file(
     decode_reader(BufReader::new(source), width, height)
 }
 
+/// The box a stored image must fit so that it fits `width`×`height` upright.
+fn stored_box(orientation: Orientation, width: u32, height: u32) -> (u32, u32) {
+    match orientation {
+        Orientation::Rotate90
+        | Orientation::Rotate270
+        | Orientation::Rotate90FlipH
+        | Orientation::Rotate270FlipH => (height, width),
+        _ => (width, height),
+    }
+}
+
+fn try_reduced_jpeg(file: &mut fs::File, len: u64, width: u32, height: u32) -> Option<RgbaImage> {
+    let mut bytes = vec![0; 2];
+    file.read_exact(&mut bytes).ok()?;
+    if bytes != [0xff, 0xd8] {
+        return None;
+    }
+    let rest = len.checked_sub(2)?;
+    bytes.try_reserve_exact(rest as usize).ok()?;
+    Bounded {
+        reader: file,
+        len: rest,
+        position: 0,
+    }
+    .read_to_end(&mut bytes)
+    .ok()?;
+    let reduced = crate::jpeg::reduced(&bytes, |w, h, orientation| {
+        // The final box filter needs some excess resolution to stay smooth.
+        // Beyond PIXEL_LIMIT nothing else can decode it, so take what exists.
+        let (box_w, box_h) = stored_box(orientation, width, height);
+        let (fit_w, fit_h) = fit_dimensions(w, h, box_w, box_h);
+        (w * 2 >= fit_w * 3 && h * 2 >= fit_h * 3) || u64::from(w) * u64::from(h) * 64 > PIXEL_LIMIT
+    })?;
+    drop(bytes);
+    Some(finish_image(
+        DynamicImage::ImageRgb8(reduced.image),
+        reduced.orientation,
+        width,
+        height,
+    ))
+}
+
 fn try_exif_thumbnail(file: &mut fs::File, len: u64, width: u32, height: u32) -> Option<RgbaImage> {
     let thumb = crate::exif::extract(file, len)?;
     let (tw, th) = thumb.thumb_dims;
-    let swap = matches!(
-        thumb.orientation,
-        Orientation::Rotate90
-            | Orientation::Rotate270
-            | Orientation::Rotate90FlipH
-            | Orientation::Rotate270FlipH
-    );
-    let (req_w, req_h) = if swap {
-        (height, width)
-    } else {
-        (width, height)
-    };
+    let (req_w, req_h) = stored_box(thumb.orientation, width, height);
     let (fit_w, fit_h) = fit_dimensions(tw, th, req_w, req_h);
     let oversized_main = thumb
         .main_dims
@@ -264,6 +501,9 @@ struct Bounded<R> {
 }
 impl<R: Read> Read for Bounded<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if expired() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
         let count = buf.len().min((self.len - self.position) as usize);
         let read = self.reader.read(&mut buf[..count])?;
         self.position += read as u64;
@@ -277,9 +517,19 @@ impl<R: Read> Read for Bounded<R> {
         let remaining = self.len - self.position;
         buf.try_reserve_exact(remaining as usize)
             .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
-        let read = (&mut self.reader).take(remaining).read_to_end(buf)?;
-        self.position += read as u64;
-        Ok(read)
+        let start = buf.len();
+        // In pieces, to notice the deadline on slow storage.
+        loop {
+            if expired() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let wanted = (self.len - self.position).min(1 << 20);
+            let read = (&mut self.reader).take(wanted).read_to_end(buf)? as u64;
+            self.position += read;
+            if read < wanted || wanted == 0 {
+                return Ok(buf.len() - start);
+            }
+        }
     }
 }
 impl<R: Seek> Seek for Bounded<R> {
@@ -474,18 +724,7 @@ fn finish_image(
 ) -> RgbaImage {
     // Rotate only the thumbnail, avoiding a second full-resolution allocation
     // and a full-image rotation pass for portrait JPEGs.
-    let swap = matches!(
-        orientation,
-        Orientation::Rotate90
-            | Orientation::Rotate270
-            | Orientation::Rotate90FlipH
-            | Orientation::Rotate270FlipH
-    );
-    let (target_w, target_h) = if swap {
-        (height, width)
-    } else {
-        (width, height)
-    };
+    let (target_w, target_h) = stored_box(orientation, width, height);
     let (src_w, src_h) = (image.width(), image.height());
     let (dst_w, dst_h) = fit_dimensions(src_w, src_h, target_w, target_h);
     let mut thumb = match &image {
@@ -756,15 +995,16 @@ mod tests {
     }
     #[test]
     fn attempts_include_failures_and_output_is_bounded() {
-        let mut b = Budget::new(2);
-        assert!(b.begin(100));
-        assert!(b.begin(100));
-        assert!(!b.begin(100));
-        let mut b = Budget::new(10);
+        let image = Entry::new("a.png", crate::entry::Kind::File);
+        let mut b = Budget::new(2, None);
+        assert!(b.begin(&image, 100));
+        assert!(b.begin(&image, 100));
+        assert!(!b.begin(&image, 100));
+        let mut b = Budget::new(10, None);
         b.bytes_left = 99;
-        assert!(!b.begin(100));
+        assert!(!b.begin(&image, 100));
         assert_eq!(b.attempts_left, 10);
-        let mut b = Budget::new(4096);
+        let mut b = Budget::new(4096, None);
         for _ in 0..PLACEMENT_LIMIT {
             assert!(b.can_draw(1));
             b.placed(1);
@@ -802,8 +1042,8 @@ mod tests {
         RgbaImage::from_pixel(30, 20, Rgba([200, 30, 30, 255]))
             .save_with_format(&path, image::ImageFormat::Png)
             .unwrap();
-        let mut cache = Cache::new(None);
-        let image = load(&path, 30, 20, &mut cache);
+        let cache = Cache::new(crate::cache::Location::Off, None);
+        let image = load(&path, 30, 20, &cache);
         std::fs::remove_file(&path).unwrap();
         assert_eq!(image.unwrap().get_pixel(15, 10), &Rgba([200, 30, 30, 255]));
     }

@@ -73,6 +73,30 @@ pub fn system_decoder(path: &Path) -> bool {
     matches!(ext, b"jpg" | b"jpeg") || is_system_preview(ext)
 }
 
+/// How a file is previewed without a decoder in lsa: a thumbnail the desktop
+/// already made on Linux, a system framework on macOS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum External {
+    Pdf,
+    Video,
+}
+
+/// Files with such a preview. Kept apart from [`Classification::preview`] so
+/// that videos and PDFs do not count as images when choosing the layout. Only
+/// containers AVFoundation reads qualify on macOS.
+pub fn external_preview(path: &Path) -> Option<External> {
+    let mut buf = [0u8; 8];
+    let len = folded_extension(path, &mut buf)?;
+    match &buf[..len] {
+        b"pdf" => Some(External::Pdf),
+        b"mp4" | b"mov" | b"m4v" => Some(External::Video),
+        b"mkv" | b"webm" | b"avi" | b"mpeg" | b"mpg" if !cfg!(target_os = "macos") => {
+            Some(External::Video)
+        }
+        _ => None,
+    }
+}
+
 /// One filename-only classification for styling and decoder eligibility. Unknown
 /// extensions remain ordinary files; no content sniffing on the text path.
 pub fn classify(path: &Path) -> Classification {
@@ -178,5 +202,28 @@ mod tests {
             classify(Path::new("unknown.new-format")).category,
             Category::File
         );
+    }
+    #[test]
+    fn external_previews_are_not_image_candidates() {
+        for (extension, kind, everywhere) in [
+            ("pdf", External::Pdf, true),
+            ("MP4", External::Video, true),
+            ("mov", External::Video, true),
+            ("m4v", External::Video, true),
+            ("mkv", External::Video, false),
+            ("webm", External::Video, false),
+            ("avi", External::Video, false),
+            ("mpeg", External::Video, false),
+            ("mpg", External::Video, false),
+        ] {
+            let path = format!("file.{extension}");
+            let path = Path::new(&path);
+            let expected = (everywhere || !cfg!(target_os = "macos")).then_some(kind);
+            assert_eq!(external_preview(path), expected, "{extension}");
+            assert!(!classify(path).preview, "{extension}");
+        }
+        for name in ["a.png", "a.heic", "a.mp3", "a.txt", "pdf", ".pdf"] {
+            assert_eq!(external_preview(Path::new(name)), None, "{name}");
+        }
     }
 }

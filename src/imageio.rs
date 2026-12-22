@@ -5,7 +5,8 @@
 //! pay no startup cost (linking them measured +0.7 ms per launch). ImageIO
 //! reads through callbacks on the descriptor lsa already opened and
 //! validated; it never reopens the path. Prototypes, struct layouts and
-//! constants were checked against the macOS 14 SDK headers.
+//! constants were checked against the macOS 14 SDK headers. Other
+//! framework code shares the loading, ownership and drawing helpers.
 use image::RgbaImage;
 use std::{
     ffi::{CStr, c_char, c_void},
@@ -16,15 +17,15 @@ use std::{
     sync::OnceLock,
 };
 
-type Ref = *const c_void;
+pub(crate) type Ref = *const c_void;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Rect {
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
+pub(crate) struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
 }
 
 // CGDataProviderDirectCallbacks: 40 bytes, getBytesAtPosition at offset 24.
@@ -38,17 +39,19 @@ struct DirectCallbacks {
     release_info: Option<unsafe extern "C" fn(*mut c_void)>,
 }
 
-const NUMBER_SINT64: isize = 4; // kCFNumberSInt64Type
+pub(crate) const NUMBER_SINT64: isize = 4; // kCFNumberSInt64Type
 const UTF8: u32 = 0x0800_0100; // kCFStringEncodingUTF8
 const PREMULTIPLIED_RGBA: u32 = 1 | (4 << 12); // AlphaPremultipliedLast | ByteOrder32Big
 const INTERPOLATION_HIGH: i32 = 3;
 
 #[allow(clippy::type_complexity)]
-struct Api {
+pub(crate) struct Api {
+    pool_push: unsafe extern "C" fn() -> *mut c_void,
+    pool_pop: unsafe extern "C" fn(*mut c_void),
     release: unsafe extern "C" fn(Ref),
     dictionary_create: unsafe extern "C" fn(Ref, *const Ref, *const Ref, isize, Ref, Ref) -> Ref,
     dictionary_get_value: unsafe extern "C" fn(Ref, Ref) -> Ref,
-    number_create: unsafe extern "C" fn(Ref, isize, *const c_void) -> Ref,
+    pub number_create: unsafe extern "C" fn(Ref, isize, *const c_void) -> Ref,
     number_get_value: unsafe extern "C" fn(Ref, isize, *mut c_void) -> u8,
     get_type_id: unsafe extern "C" fn(Ref) -> usize,
     number_type_id: unsafe extern "C" fn() -> usize,
@@ -86,18 +89,18 @@ struct Api {
 unsafe impl Send for Api {}
 unsafe impl Sync for Api {}
 
-fn api() -> Option<&'static Api> {
+pub(crate) fn api() -> Option<&'static Api> {
     static API: OnceLock<Option<Api>> = OnceLock::new();
     API.get_or_init(|| unsafe { load() }).as_ref()
 }
 
-unsafe fn open(path: &CStr) -> Option<*mut c_void> {
+pub(crate) unsafe fn open(path: &CStr) -> Option<*mut c_void> {
     let library = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
     (!library.is_null()).then_some(library)
 }
 
 // A function symbol, transmuted to its checked prototype.
-unsafe fn function<T: Copy>(library: *mut c_void, name: &CStr) -> Option<T> {
+pub(crate) unsafe fn function<T: Copy>(library: *mut c_void, name: &CStr) -> Option<T> {
     let symbol = unsafe { libc::dlsym(library, name.as_ptr()) };
     (!symbol.is_null()).then(|| unsafe { std::mem::transmute_copy(&symbol) })
 }
@@ -109,7 +112,7 @@ unsafe fn address(library: *mut c_void, name: &CStr) -> Option<Ref> {
 }
 
 // The value of an exported constant object such as a CFStringRef key.
-unsafe fn constant(library: *mut c_void, name: &CStr) -> Option<Ref> {
+pub(crate) unsafe fn constant(library: *mut c_void, name: &CStr) -> Option<Ref> {
     let value = unsafe { address(library, name)?.cast::<Ref>().read() };
     (!value.is_null()).then_some(value)
 }
@@ -119,6 +122,7 @@ unsafe fn load() -> Option<Api> {
         let cf = open(c"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")?;
         let cg = open(c"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")?;
         let io = open(c"/System/Library/Frameworks/ImageIO.framework/ImageIO")?;
+        let objc = open(c"/usr/lib/libobjc.A.dylib")?;
         let release: unsafe extern "C" fn(Ref) = function(cf, c"CFRelease")?;
         let dictionary_create: unsafe extern "C" fn(
             Ref,
@@ -156,6 +160,8 @@ unsafe fn load() -> Option<Api> {
             return None;
         }
         Some(Api {
+            pool_push: function(objc, c"objc_autoreleasePoolPush")?,
+            pool_pop: function(objc, c"objc_autoreleasePoolPop")?,
             release,
             dictionary_create,
             dictionary_get_value: function(cf, c"CFDictionaryGetValue")?,
@@ -231,10 +237,24 @@ impl Drop for QuietStderr {
     }
 }
 
+/// Frees on drop what frameworks autoreleased on this thread since `new`. A
+/// thread without a run loop otherwise keeps all of it until the thread ends.
+pub(crate) struct Pool<'a>(&'a Api, *mut c_void);
+impl<'a> Pool<'a> {
+    pub fn new(api: &'a Api) -> Self {
+        Self(api, unsafe { (api.pool_push)() })
+    }
+}
+impl Drop for Pool<'_> {
+    fn drop(&mut self) {
+        unsafe { (self.0.pool_pop)(self.1) }
+    }
+}
+
 /// An owned (+1) Core Foundation object, released on drop.
-struct Owned<'a>(Ref, &'a Api);
+pub(crate) struct Owned<'a>(pub Ref, &'a Api);
 impl<'a> Owned<'a> {
-    fn new(api: &'a Api, object: Ref, what: &'static str) -> Result<Self, &'static str> {
+    pub fn new(api: &'a Api, object: Ref, what: &'static str) -> Result<Self, &'static str> {
         if object.is_null() {
             Err(what)
         } else {
@@ -265,6 +285,9 @@ unsafe extern "C" fn read_at(
     let Ok(position) = u64::try_from(position) else {
         return 0;
     };
+    if crate::preview::expired() {
+        return 0;
+    }
     let Some(available) = source.len.checked_sub(position) else {
         return 0;
     };
@@ -301,6 +324,21 @@ static CALLBACKS: DirectCallbacks = DirectCallbacks {
     release_info: Some(release_source),
 };
 
+/// A data provider reading at most `len` bytes of `file`.
+pub(crate) fn provider<'a>(api: &'a Api, file: &File, len: u64) -> Result<Owned<'a>, &'static str> {
+    let file = file.try_clone().map_err(|_| "cannot share source")?;
+    let info = Box::into_raw(Box::new(Source { file, len })).cast::<c_void>();
+    unsafe {
+        let provider = (api.provider_create_direct)(info, len as i64, &CALLBACKS);
+        if provider.is_null() {
+            // Not handed over; free it here rather than risk a double release.
+            release_source(info);
+            return Err("no data provider");
+        }
+        Ok(Owned(provider, api))
+    }
+}
+
 /// Content types lsa accepts from ImageIO; anything else (a `.jpg` holding a
 /// PNG, say) is refused here and left to the Rust decoders.
 fn supported(kind: &str) -> bool {
@@ -328,7 +366,7 @@ unsafe fn number(api: &Api, dictionary: Ref, key: Ref) -> Option<i64> {
     }
 }
 
-unsafe fn dictionary<'a, const N: usize>(
+pub(crate) unsafe fn dictionary<'a, const N: usize>(
     api: &'a Api,
     pairs: [(Ref, Ref); N],
 ) -> Result<Owned<'a>, &'static str> {
@@ -349,13 +387,69 @@ unsafe fn dictionary<'a, const N: usize>(
 
 /// Largest size with the same aspect ratio fitting `width`×`height`; small
 /// sources scale up, matching the Rust decoders' thumbnails.
-fn fit(source: (u64, u64), width: u32, height: u32) -> (u32, u32) {
+pub(crate) fn fit(source: (u64, u64), width: u32, height: u32) -> (u32, u32) {
     let (w, h) = (source.0.max(1) as f64, source.1.max(1) as f64);
     let scale = (f64::from(width) / w).min(f64::from(height) / h);
     (
         ((w * scale).round() as u32).clamp(1, width),
         ((h * scale).round() as u32).clamp(1, height),
     )
+}
+
+/// What `paint` draws in an sRGB bitmap context over pixels of `fill` bytes, as
+/// premultiplied RGBA8888: preview composites it directly onto the checker
+/// canvas without a demultiply/remultiply pass.
+pub(crate) unsafe fn bitmap(
+    api: &Api,
+    (width, height): (u32, u32),
+    fill: u8,
+    paint: impl FnOnce(Ref),
+) -> Result<RgbaImage, &'static str> {
+    let mut pixels = vec![fill; width as usize * height as usize * 4];
+    unsafe {
+        let context = Owned::new(
+            api,
+            (api.bitmap_context_create)(
+                pixels.as_mut_ptr().cast(),
+                width as usize,
+                height as usize,
+                8,
+                width as usize * 4,
+                api.srgb_space,
+                PREMULTIPLIED_RGBA,
+            ),
+            "no bitmap context",
+        )?;
+        (api.context_set_interpolation_quality)(context.0, INTERPOLATION_HIGH);
+        paint(context.0);
+    }
+    RgbaImage::from_raw(width, height, pixels).ok_or("invalid bitmap")
+}
+
+/// A CGImage scaled to fit `width`×`height`. Drawing it into a bitmap of
+/// exactly the fitted size also converts color profiles and pixel formats.
+pub(crate) unsafe fn draw(
+    api: &Api,
+    image: Ref,
+    width: u32,
+    height: u32,
+) -> Result<RgbaImage, &'static str> {
+    unsafe {
+        let source = (
+            (api.image_get_width)(image) as u64,
+            (api.image_get_height)(image) as u64,
+        );
+        let size = fit(source, width, height);
+        bitmap(api, size, 0, |context| {
+            let rect = Rect {
+                x: 0.0,
+                y: 0.0,
+                width: f64::from(size.0),
+                height: f64::from(size.1),
+            };
+            (api.context_draw_image)(context, rect, image);
+        })
+    }
 }
 
 // ImageIO decodes these directly at thumbnail resolution: a 48 MP JPEG, HEIC
@@ -380,16 +474,10 @@ pub fn thumbnail(
     pixel_limit: u64,
 ) -> Result<RgbaImage, &'static str> {
     let api = api().ok_or("ImageIO unavailable")?;
-    let file = file.try_clone().map_err(|_| "cannot share source")?;
-    let info = Box::into_raw(Box::new(Source { file, len })).cast::<c_void>();
+    // Workers decode many images on one thread.
+    let _pool = Pool::new(api);
+    let provider = provider(api, file, len)?;
     unsafe {
-        let provider = (api.provider_create_direct)(info, len as i64, &CALLBACKS);
-        if provider.is_null() {
-            // Not handed over; free it here rather than risk a double release.
-            release_source(info);
-            return Err("no data provider");
-        }
-        let provider = Owned(provider, api);
         let source = Owned::new(
             api,
             (api.source_create_with_data_provider)(provider.0, api.no_cache_options),
@@ -481,39 +569,7 @@ pub fn thumbnail(
             image = Some(create(true)?);
         }
         let image = image.ok_or("no embedded preview within limits")?;
-        // Draw into an sRGB bitmap of exactly the fitted size: this converts
-        // color profiles and pixel formats, and scales the embedded preview.
-        let (image_w, image_h) = (
-            (api.image_get_width)(image.0) as u64,
-            (api.image_get_height)(image.0) as u64,
-        );
-        let (out_w, out_h) = fit((image_w, image_h), width, height);
-        let mut pixels = vec![0_u8; out_w as usize * out_h as usize * 4];
-        let context = Owned::new(
-            api,
-            (api.bitmap_context_create)(
-                pixels.as_mut_ptr().cast(),
-                out_w as usize,
-                out_h as usize,
-                8,
-                out_w as usize * 4,
-                api.srgb_space,
-                PREMULTIPLIED_RGBA,
-            ),
-            "no bitmap context",
-        )?;
-        (api.context_set_interpolation_quality)(context.0, INTERPOLATION_HIGH);
-        let rect = Rect {
-            x: 0.0,
-            y: 0.0,
-            width: f64::from(out_w),
-            height: f64::from(out_h),
-        };
-        (api.context_draw_image)(context.0, rect, image.0);
-        drop(context);
-        // Bitmap contexts store premultiplied RGBA8888; preview composites it
-        // directly onto the checker canvas without a demultiply/remultiply pass.
-        RgbaImage::from_raw(out_w, out_h, pixels).ok_or("invalid bitmap")
+        draw(api, image.0, width, height)
     }
 }
 #[cfg(test)]

@@ -1,4 +1,10 @@
-use std::{ffi::OsString, path::PathBuf};
+use crate::cache::Location;
+use std::{
+    ffi::{CString, OsString},
+    os::unix::ffi::OsStringExt,
+    path::PathBuf,
+    time::Duration,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Protocol {
@@ -56,6 +62,7 @@ pub enum Sort {
     Name,
     Size,
     Time,
+    Extension,
     None,
 }
 
@@ -101,6 +108,8 @@ pub struct Options {
     pub header: bool,
     pub reverse: bool,
     pub sort: Sort,
+    /// Shell patterns for directory entries to leave out.
+    pub ignore: Vec<CString>,
     pub dirs_first: bool,
     pub directory: bool,
     pub classify: bool,
@@ -115,6 +124,8 @@ pub struct Options {
     pub hyperlink: When,
     pub protocol: Protocol,
     pub preview_limit: usize,
+    /// Longest total wait for previews; `None` waits for all of them.
+    pub preview_time: Option<Duration>,
     pub thumbnail_size: Option<usize>,
     pub diagnose: bool,
     pub cache_dir: Option<PathBuf>,
@@ -159,12 +170,14 @@ Everyday options:
                         Default: follow directory operands unless -l, -d or -F
   -F, --classify        Append / @ * | = type indicators
   -p                    Append / to directories only
-  -t / -S               Sort newest / largest first
+  -I, --ignore=PATTERN  Leave out names matching a shell pattern (repeatable);
+                        quote it: -I '*.o'. Paths you name are always listed
+  -t / -S / -X          Sort newest first / largest first / by extension
   -r, --reverse         Reverse the order within directory groups
   -U                    Keep filesystem order (skip sorting)
   -f                    Include hidden entries and . / .., skip sorting
   -v                    Natural name order (already the default)
-  --sort=name|size|time|none
+  --sort=name|size|time|extension|none
                         Natural, case-insensitive name order is the default
   --dirs-first          Group directories before other entries
   --header              Long output with column headings (implies -l)
@@ -198,11 +211,16 @@ Images:
                         Long output keeps its one-row miniatures
   --no-images           Text only; never open image contents
   --protocol=auto|kitty|none
-                        Auto recognizes Ghostty, Kitty and Rex sessions
+                        Auto recognizes Ghostty, Kitty, Rex, WezTerm, iTerm2,
+                        Konsole, Warp, Rio and Kaku
   --preview-limit=N     Preview attempts across all paths (0..4096; default 256)
-  --cache-dir=PATH      Opt-in, bounded thumbnail cache (also accepts a space)
-  --no-cache            Disable caching regardless of option order
-  --clear-cache         Clear the selected cache and exit; requires --cache-dir
+  --preview-time=SECONDS|none
+                        Longest wait for previews (default 2); names of the
+                        remaining entries follow as text
+  --cache-dir=PATH      Keep the thumbnail cache here instead of the user cache
+                        directory (at most 128 MiB either way)
+  --no-cache            Neither read nor write cached thumbnails
+  --clear-cache         Delete cached thumbnails and exit
   --cache-stats         Report cache counters to stderr
   --diagnose            Explain each layout without decoding or accessing cache
   --help / --version    Show help / version
@@ -220,9 +238,10 @@ as do image-disabling flags. A notice explains this. Pipes default to plain
 names, one per line; explicit columns and comma-separated output still apply;
 --grid never sends images to pipes. Unknown terminals, SSH sessions and
 multiplexers other than Rex use text. On macOS, HEIC/HEIF, AVIF, TIFF, JPEG XL,
-PSD and camera RAW previews use the system image decoders. Preview failures are
-quiet and never hide names. Filenames are complete, with terminal controls
-escaped.
+PSD, camera RAW, PDF and MP4/MOV previews use the system decoders. Elsewhere,
+videos and PDFs show the thumbnail your file manager made, if any. Preview
+failures are quiet and never hide names. Filenames are complete, with terminal
+controls escaped.
 
 Exit: 0 success (including closed pipes), 1 listing/output/cache-clear error,
 2 invalid options. See README.md for details and resource limits.
@@ -241,6 +260,14 @@ impl Options {
     fn hidden(&mut self, dots: bool) {
         self.all = true;
         self.dot_entries = dots;
+    }
+    fn ignore(&mut self, pattern: Option<OsString>, option: &str) -> Result<(), String> {
+        let pattern = pattern
+            .filter(|p| !p.is_empty())
+            .and_then(|p| CString::new(p.into_vec()).ok())
+            .ok_or_else(|| format!("{option} requires a pattern"))?;
+        self.ignore.push(pattern);
+        Ok(())
     }
     fn readable_sizes(&mut self) {
         self.human = true;
@@ -301,8 +328,12 @@ impl Options {
             (false, false) => None,
         }
     }
-    pub fn cache_path(&self) -> Option<&std::path::Path> {
-        self.cache_dir.as_deref().filter(|_| !self.no_cache)
+    pub fn cache_location(&self) -> Location<'_> {
+        match &self.cache_dir {
+            _ if self.no_cache => Location::Off,
+            Some(path) => Location::At(path),
+            None => Location::Default,
+        }
     }
     pub fn needs_metadata(&self) -> bool {
         self.long || self.inode || self.blocks || matches!(self.sort, Sort::Time | Sort::Size)
@@ -331,9 +362,25 @@ fn parse_width(value: &str) -> Result<usize, String> {
         .ok_or_else(|| "width must be an integer from 1 to 65535".into())
 }
 
+fn parse_seconds(value: &str) -> Result<Option<Duration>, String> {
+    if value == "none" {
+        return Ok(None);
+    }
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|n| *n > 0.0 && *n <= 3600.0)
+        .map(|n| Some(Duration::from_secs_f64(n)))
+        .ok_or_else(|| {
+            "--preview-time must be none or seconds above 0, up to 3600; --no-images disables previews"
+                .into()
+        })
+}
+
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, String> {
     let mut opts = Options {
         preview_limit: 256,
+        preview_time: Some(Duration::from_secs(2)),
         human: true,
         ..Options::default()
     };
@@ -417,6 +464,11 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, String
                 }
                 opts.cache_dir = Some(s[12..].into());
             }
+            "--ignore" => {
+                let value = args.next();
+                opts.ignore(value, "--ignore")?;
+            }
+            _ if s.starts_with("--ignore=") => opts.ignore(Some(s[9..].into()), "--ignore")?,
             _ if s == "--width" || s.starts_with("--width=") => {
                 let value = option_value(s, &mut args, "--width requires an integer")?;
                 opts.width = Some(parse_width(&value)?);
@@ -451,14 +503,18 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, String
                 };
             }
             _ if s == "--sort" || s.starts_with("--sort=") => {
-                let value =
-                    option_value(s, &mut args, "--sort requires name, size, time, or none")?;
+                let value = option_value(
+                    s,
+                    &mut args,
+                    "--sort requires name, size, time, extension, or none",
+                )?;
                 opts.sort = match value.as_str() {
                     "name" | "version" => Sort::Name,
                     "size" => Sort::Size,
                     "time" | "modified" => Sort::Time,
+                    "extension" => Sort::Extension,
                     "none" => Sort::None,
-                    _ => return Err("sort must be name, size, time, or none".into()),
+                    _ => return Err("sort must be name, size, time, extension, or none".into()),
                 };
             }
             _ if s == "--protocol" || s.starts_with("--protocol=") => {
@@ -469,6 +525,10 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, String
                     "none" => Protocol::None,
                     _ => return Err("protocol must be auto, kitty, or none".into()),
                 };
+            }
+            _ if s == "--preview-time" || s.starts_with("--preview-time=") => {
+                let value = option_value(s, &mut args, "--preview-time requires seconds or none")?;
+                opts.preview_time = parse_seconds(&value)?;
             }
             _ if s == "--preview-limit"
                 || s.starts_with("--preview-limit=")
@@ -564,6 +624,15 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, String
                         'S' => opts.sort = Sort::Size,
                         'U' => opts.sort = Sort::None,
                         'v' => opts.sort = Sort::Name,
+                        'X' => opts.sort = Sort::Extension,
+                        'I' => {
+                            let value = if flags.as_str().is_empty() {
+                                args.next()
+                            } else {
+                                Some(flags.by_ref().collect::<String>().into())
+                            };
+                            opts.ignore(value, "-I")?;
+                        }
                         'R' => opts.recursive = true,
                         'f' => {
                             opts.hidden(true);
@@ -590,10 +659,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, String
             }
         }
     }
-    if opts.clear_cache
-        && (opts.cache_dir.is_none() || opts.no_cache || opts.diagnose || !opts.paths.is_empty())
-    {
-        return Err("--clear-cache requires --cache-dir and cannot combine with paths, --no-cache, or --diagnose".into());
+    if opts.clear_cache && (opts.no_cache || opts.diagnose || !opts.paths.is_empty()) {
+        return Err("--clear-cache cannot combine with paths, --no-cache, or --diagnose".into());
     }
     if opts.paths.is_empty() && !opts.clear_cache {
         opts.paths.push(".".into());
@@ -633,6 +700,30 @@ mod tests {
         let o = args(&["-pv"]).unwrap();
         assert!(o.slash && !o.classify && o.sort == Sort::Name);
         assert_eq!(args(&["-tv"]).unwrap().sort, Sort::Name);
+        for flags in [
+            &["-X"][..],
+            &["-tX"],
+            &["--sort=extension"],
+            &["--sort", "extension"],
+        ] {
+            assert_eq!(args(flags).unwrap().sort, Sort::Extension, "{flags:?}");
+        }
+        for flags in [
+            &["-I", "*.o", "-I*.d"][..],
+            &["-lI", "*.o", "-aI*.d"],
+            &["--ignore=*.o", "--ignore", "*.d"],
+        ] {
+            let o = args(flags).unwrap();
+            assert_eq!(
+                o.ignore,
+                [c"*.o".to_owned(), c"*.d".to_owned()],
+                "{flags:?}"
+            );
+            assert_eq!(o.paths, [PathBuf::from(".")]);
+        }
+        for flags in [&["-I"][..], &["--ignore"], &["--ignore="], &["-I", ""]] {
+            assert!(args(flags).unwrap_err().ends_with("requires a pattern"));
+        }
         let o = args(&["-is"]).unwrap();
         assert!(!o.long && o.inode && o.blocks && o.needs_metadata());
         let o = args(&["-o"]).unwrap();
@@ -784,6 +875,18 @@ mod tests {
             assert!(args(&[a]).is_err(), "{a}");
         }
         assert_eq!(args(&["--preview-limit=0"]).unwrap().preview_limit, 0);
+        assert_eq!(
+            args(&[]).unwrap().preview_time,
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(args(&["--preview-time=none"]).unwrap().preview_time, None);
+        assert_eq!(
+            args(&["--preview-time", "0.5"]).unwrap().preview_time,
+            Some(Duration::from_millis(500))
+        );
+        for bad in ["0", "-1", "nan", "inf", "3601", "soon", ""] {
+            assert!(args(&[&format!("--preview-time={bad}")]).is_err(), "{bad}");
+        }
     }
     #[test]
     fn explicit_appearance_flags_follow_argument_order() {
@@ -904,20 +1007,30 @@ mod tests {
         );
     }
     #[test]
-    fn cache_controls_are_explicit_and_disable_wins() {
-        assert!(args(&[]).unwrap().cache_path().is_none());
+    fn cache_defaults_to_the_user_directory_and_disable_wins() {
+        assert_eq!(args(&[]).unwrap().cache_location(), Location::Default);
+        assert_eq!(
+            args(&["--cache-dir=local"]).unwrap().cache_location(),
+            Location::At("local".as_ref())
+        );
         for flags in [
             vec!["--cache-dir=local", "--no-cache"],
             vec!["--no-cache", "--cache-dir", "local"],
+            vec!["--no-cache"],
         ] {
-            assert!(args(&flags).unwrap().cache_path().is_none());
+            assert_eq!(args(&flags).unwrap().cache_location(), Location::Off);
         }
-        let o = args(&["--clear-cache", "--cache-dir=local"]).unwrap();
-        assert!(o.clear_cache && o.paths.is_empty());
+        for flags in [
+            &["--clear-cache", "--cache-dir=local"][..],
+            &["--clear-cache"],
+        ] {
+            let o = args(flags).unwrap();
+            assert!(o.clear_cache && o.paths.is_empty());
+        }
         for flags in [
             vec!["--cache-dir"],
             vec!["--cache-dir="],
-            vec!["--clear-cache"],
+            vec!["--clear-cache", "some-path"],
             vec!["--clear-cache", "--cache-dir=x", "--no-cache"],
             vec!["--clear-cache", "--cache-dir=x", "--diagnose"],
             vec!["--clear-cache", "--cache-dir=x", "some-path"],

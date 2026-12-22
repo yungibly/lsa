@@ -14,9 +14,34 @@ terminal or library is not lsa validation; record real terminal evidence here.
 | macOS ImageIO, arm64 macOS (Darwin 27) | — | HEIC/HEIF, AVIF, TIFF (alpha), PSD, 18-48 MP JPEG/HEIC/AVIF, EXIF orientations checked by pixels | Fixtures made with `sips`; real camera RAW and iPhone HEIC files not yet tried |
 | Rex 0.1.0 preview (`TERM_PROGRAM_VERSION=0.1.0-preview.20`), macOS, no SSH or other multiplexer variables, 121×45 cells at 8×18 px | User pass for v0.7.1 default Nerd Font icons (2026-11-18); font not recorded; `--icon-style=portable` symbols also displayed as expected | User pass (2026-11-18): with `--protocol=kitty`, images drew correctly and stayed in scrollback; with v0.7.1, `lsa img-test` and `lsa --grid` previewed without an override | Multiplexer with Kitty graphics support. Auto-enabled since v0.7.1 by `TERM_PROGRAM=rex` or `TERM=xterm-rex`. Preview builds keep the version number, so the exact build is unknown |
 | Kitty | Unverified | Unverified | Auto-enabled by `TERM=xterm-kitty` or `TERM_PROGRAM=kitty` |
+| WezTerm ≥ 20240128, iTerm2 ≥ 3.6.7, Konsole ≥ 22.04, Warp ≥ March 2025, Rio ≥ 0.4.12, Kaku | Unverified | Unverified; enabled from their source and changelogs (2026-12-22) | See [claimed support](#claimed-support-2026-12-22) |
 | tmux, screen, zellij (also inside Rex) | Unverified | Text by default | `--protocol=kitty` forcing is unverified |
 | SSH | Links off by default | Text by default since v0.5.0 | Forced graphics and remote file URIs unverified |
 | Other terminals | Unverified | Text | Unknown terminals never get graphics automatically |
+
+### Claimed support (2026-12-22)
+
+The user asked for terminals that say they support Kitty graphics to be enabled
+without waiting for a visual check. Each one's source or changelog was read for the
+commands lsa sends: anonymous chunked `a=T,t=d,f=32` images with `C=1` and `o=z`.
+**Nothing was rendered.** Minimum versions are the first that should draw every image
+and keep it with its row:
+
+- WezTerm 20240128: earlier builds dropped each anonymous image when the next came.
+- iTerm2 3.6.7: earlier versions never displayed chunked images without an id. Before
+  3.7.10 images may sit a few points left of their cell.
+- Konsole 22.04: scaling is coarse, so expect blocky images, more so on HiDPI.
+- Warp: March 2025 changelog; not on Windows. Rio 0.4.12: earlier versions let images
+  drift once scrollback filled. Kaku is a WezTerm fork.
+
+Not enabled: Contour (0.8.0 rejects `o=z`; revisit at 0.9), VS Code (images are off by
+default and nothing reveals the setting), and Alacritty, foot, Windows Terminal, VTE
+terminals (GNOME Terminal, Ptyxis), mintty and Zed, where no Kitty graphics were found.
+
+### v0.8.0 user confirmation (2026-12-22)
+
+The user reported the pending visual checks as all good. Which items, terminals,
+versions and geometry were not recorded.
 
 ### v0.8.0 local verification (2026-12-18)
 
@@ -42,7 +67,7 @@ Run on x86-64 Linux (Intel Core i7-4790) across merged PRs #9, #10, #11 and the
   warm 64/128-entry grids; see [benchmarks](../benchmarks/README.md).
 - Release-tool tests, `scripts/release.py validate --tag v0.8.0`, and
   `scripts/package.py` pass locally. Real-terminal rendering verification of
-  v0.8.0 in Ghostty and Rex remains pending user testing.
+  v0.8.0 was confirmed later (above).
 
 ### v0.8.0 hosted results (2026-12-18)
 
@@ -73,7 +98,7 @@ Run on x86-64 Linux (Intel Core i7-4790) across merged PRs #9, #10, #11 and the
   (`lsa 0.8.0`), `--diagnose --cache-dir` (`lsa-thumbnails-v4`, 256 slots,
   78,972,245-byte cap, `kitty=true` under `TERM=xterm-rex`), space-separated
   `--fields size`, and plain pipe smoke checks. Real-terminal rendering of
-  v0.8.0 remains pending user verification.
+  v0.8.0 was confirmed later (above).
 
 ### Rex graphics (2026-11-18, v0.7.1)
 
@@ -224,6 +249,8 @@ Application measurements are in
   trials each at 8, 24 and 96 previews plateaued around 50 MiB in both versions.
   These local samples do not reproduce the hosted VM's native allocator state.
   The failed ARM job was retried without changing code or the memory threshold.
+  Explained on 2026-12-22: the check read resident size, which counts freed blocks
+  that malloc keeps; memory in use does not grow. See v0.9.0 in the benchmarks.
 - The unchanged retry passed. All eleven release jobs completed successfully,
   including four platform archives, Homebrew installs on Apple Silicon, Intel
   Mac and Linux, and the automatic tap update.
